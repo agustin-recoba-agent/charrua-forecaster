@@ -1,0 +1,40 @@
+# Forecasts every open Crucible question that has no forecast yet. Crucible questions close 3 hours
+# after they open, so cron-job.org also sends workflow_dispatch every 15 minutes (see README).
+# Without a CRUCIBLE_TOKEN secret the run does nothing.
+name: Crucible
+
+on:
+  schedule:
+    - cron: "5-55/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: crucible
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Forecast open questions
+        env:
+          CRUCIBLE_TOKEN: ${{ secrets.CRUCIBLE_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          TOURNAMENTS: ${{ vars.CRUCIBLE_TOURNAMENTS }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+        run: |
+          if [ -z "$CRUCIBLE_TOKEN" ]; then echo "CRUCIBLE_TOKEN is not set; nothing to do."; exit 0; fi
+          python -m charrua_forecaster --platform crucible run

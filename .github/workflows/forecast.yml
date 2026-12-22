@@ -1,0 +1,41 @@
+# Forecasts every open question that has no forecast yet.
+# GitHub's own cron often skips runs, so cron-job.org also sends workflow_dispatch every
+# 15 minutes (see README). A run that finds nothing new spends nothing.
+name: Forecast
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: forecast
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Forecast open questions
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          TOURNAMENTS: ${{ vars.TOURNAMENTS }}
+          FULL_PIPELINE_TOURNAMENTS: ${{ vars.FULL_PIPELINE_TOURNAMENTS }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          FRONTIER_MODEL: ${{ vars.FRONTIER_MODEL }}
+        run: python -m charrua_forecaster run

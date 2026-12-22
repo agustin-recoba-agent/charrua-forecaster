@@ -1,0 +1,74 @@
+import pytest
+
+from charrua_forecaster.platform import CRUCIBLE, METACULUS, Platform, PlatformError
+
+from .fakes import Response, Session, binary_raw, post, question
+
+
+def platform(answer, token="tok"):
+    session = Session(answer)
+    return Platform(METACULUS, token, session=session, sleep=lambda s: None), session
+
+
+def test_token_header_and_pagination_until_the_last_page():
+    pages = [
+        {"results": [post(1, binary_raw(11)), post(2, binary_raw(12))], "next": "page-2"},
+        {"results": [post(3, binary_raw(13))], "next": None},
+    ]
+    client, session = platform(lambda m, u, kw: Response(body=pages[kw["params"]["offset"] // 100]))
+    questions = client.open_questions("minibench")
+    assert [q.question_id for q in questions] == [11, 12, 13]
+    assert session.headers["Authorization"] == "Token tok"
+    params = session.calls[0][2]["params"]
+    assert params["tournaments"] == "minibench" and params["statuses"] == "open" and params["with_cp"] == "true"
+
+
+def test_an_empty_page_ends_the_walk_even_with_a_next_link():
+    client, session = platform(lambda m, u, kw: Response(body={"results": [], "next": "more"}))
+    assert client.open_questions("series-2") == []
+    assert len(session.calls) == 1
+
+
+def test_forecast_and_comment_bodies():
+    client, session = platform(lambda m, u, kw: Response(body={}))
+    client.post_forecast(question(), {"probability_yes": 0.3})
+    client.post_comment(1, "why")
+    (m1, u1, k1), (m2, u2, k2) = session.calls
+    assert (m1, u1) == ("POST", "https://www.metaculus.com/api/questions/forecast/")
+    assert k1["json"] == [{"question": 10, "source": "api", "probability_yes": 0.3}]
+    assert u2.endswith("/api/comments/create/")
+    assert k2["json"] == {"on_post": 1, "text": "why", "is_private": True, "included_forecast": True}
+
+
+def test_rate_limits_are_retried_and_client_errors_are_not():
+    answers = iter([Response(429, text="slow"), Response(body={"results": [], "next": None})])
+    client, session = platform(lambda m, u, kw: next(answers))
+    client.open_questions("x")
+    assert len(session.calls) == 2
+    client, _ = platform(lambda m, u, kw: Response(400, text="bad payload"))
+    with pytest.raises(PlatformError, match="bad payload"):
+        client.post_comment(1, "x")
+
+
+def test_leaderboard_looks_up_a_slug():
+    def answer(method, url, kw):
+        if url.endswith("/projects/tournaments/minibench/"):
+            return Response(body={"id": 33204})
+        return Response(
+            body=[
+                {"is_primary_leaderboard": False, "entries": []},
+                {"is_primary_leaderboard": True, "entries": [{"rank": 1}]},
+            ]
+        )
+
+    client, session = platform(answer)
+    assert client.leaderboard("minibench") == [{"rank": 1}]
+    assert session.calls[-1][1] == "https://www.metaculus.com/api/leaderboards/project/33204/"
+    client.leaderboard("33121")
+    assert session.calls[-1][1].endswith("/leaderboards/project/33121/")
+
+
+def test_crucible_uses_its_own_host():
+    session = Session(lambda m, u, kw: Response(body={"results": [], "next": None}))
+    Platform(CRUCIBLE, "t", session=session).open_questions("series-2")
+    assert session.calls[0][1] == "https://competitions.mantic.com/api/posts/"

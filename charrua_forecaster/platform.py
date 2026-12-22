@@ -1,0 +1,106 @@
+"""Client for the Metaculus API, which Mantic's Crucible platform shares."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+
+import requests
+
+from charrua_forecaster.questions import Question, parse_post
+
+PAGE_SIZE = 100
+MAX_PAGES = 30
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
+@dataclass(frozen=True)
+class Site:
+    name: str
+    api: str
+    web: str
+
+
+METACULUS = Site("metaculus", "https://www.metaculus.com/api", "https://www.metaculus.com")
+CRUCIBLE = Site("crucible", "https://competitions.mantic.com/api", "https://competitions.mantic.com")
+SITES = {site.name: site for site in (METACULUS, CRUCIBLE)}
+
+
+class PlatformError(RuntimeError):
+    pass
+
+
+class Platform:
+    def __init__(
+        self,
+        site: Site,
+        token: str = "",
+        session: requests.Session | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        tries: int = 4,
+    ) -> None:
+        self.site = site
+        self.session = session or requests.Session()
+        self.session.headers["Accept-Language"] = "en"
+        if token:
+            self.session.headers["Authorization"] = f"Token {token}"
+        self.sleep = sleep
+        self.tries = tries
+
+    def _request(self, method: str, path: str, **kwargs) -> requests.Response:
+        url = f"{self.site.api}{path}"
+        for attempt in range(1, self.tries + 1):
+            response = self.session.request(method, url, timeout=60, **kwargs)
+            if response.status_code < 400:
+                return response
+            if response.status_code not in RETRY_STATUSES or attempt == self.tries:
+                raise PlatformError(f"{method} {url} -> {response.status_code}: {response.text[:300]}")
+            self.sleep(5 * 2**attempt)
+        raise AssertionError("unreachable")
+
+    def posts(self, params: dict) -> Iterator[dict]:
+        """Every post the filter matches, walking offsets until an empty page."""
+        for page in range(MAX_PAGES):
+            batch = self._request(
+                "GET", "/posts/", params={**params, "limit": PAGE_SIZE, "offset": page * PAGE_SIZE}
+            ).json()
+            results = batch.get("results", [])
+            yield from results
+            if not results or not batch.get("next"):
+                return
+
+    def questions(self, tournament: str, status: str, **filters) -> list[Question]:
+        params = {"tournaments": tournament, "statuses": status, "with_cp": "true", **filters}
+        return [question for post in self.posts(params) for question in parse_post(post, self.site.web, tournament)]
+
+    def open_questions(self, tournament: str) -> list[Question]:
+        return self.questions(tournament, "open")
+
+    def recent_questions(self, tournament: str, count: int) -> list[Question]:
+        """The most recently opened closed questions, from one page: real questions for a dry run."""
+        params = {"tournaments": tournament, "statuses": "closed", "order_by": "-open_time", "limit": count}
+        posts = self._request("GET", "/posts/", params=params).json().get("results", [])
+        return [question for post in posts for question in parse_post(post, self.site.web, tournament)]
+
+    def resolved_questions(self, tournament: str) -> list[Question]:
+        return [q for q in self.questions(tournament, "resolved") if q.resolution is not None]
+
+    def post_forecast(self, question: Question, payload: dict) -> None:
+        body = [{"question": question.question_id, "source": "api", **payload}]
+        self._request("POST", "/questions/forecast/", json=body)
+
+    def post_comment(self, post_id: int, text: str) -> None:
+        body = {"on_post": post_id, "text": text, "is_private": True, "included_forecast": True}
+        self._request("POST", "/comments/create/", json=body)
+
+    def leaderboard(self, tournament: str) -> list[dict]:
+        """Leaderboard entries; the endpoint takes a project id, so a slug is looked up first."""
+        if not tournament.isdigit():
+            tournament = str(self._request("GET", f"/projects/tournaments/{tournament}/").json()["id"])
+        boards = self._request("GET", f"/leaderboards/project/{tournament}/").json()
+        primary = next((board for board in boards if board.get("is_primary_leaderboard")), boards[0] if boards else {})
+        return primary.get("entries", [])
+
+    def username(self) -> str:
+        return self._request("GET", "/users/me/").json()["username"]

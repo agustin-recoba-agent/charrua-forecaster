@@ -1,0 +1,29 @@
+[project]
+name = "charrua-forecaster"
+version = "0.1.0"
+description = "A small Metaculus bot-tournament forecaster: free research, a Gemini Flash ensemble, one frontier model on donated credit."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "requests>=2.32",
+    "numpy>=2.0",
+    "scipy>=1.12",
+    "asknews>=0.11",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.setuptools]
+packages = ["charrua_forecaster"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
