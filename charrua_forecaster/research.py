@@ -5,15 +5,19 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 
 import requests
 
 from charrua_forecaster import prompts
-from charrua_forecaster.llm import Model
+from charrua_forecaster.llm import GroundingRefused, Model
 from charrua_forecaster.questions import CONTINUOUS, Question
 
 log = logging.getLogger(__name__)
@@ -21,6 +25,10 @@ log = logging.getLogger(__name__)
 SECTION_CHARS = 6000
 PAGE_CHARS = 3000
 MAX_PAGES = 3
+NEWS_ITEMS = 10
+NEWS_LOOKBACK_DAYS = 30
+GOOGLE_NEWS = "https://news.google.com/rss/search"
+WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
 USER_AGENT = "Mozilla/5.0 (compatible; charrua-forecaster research fetcher)"
 _URL = re.compile(r"https?://[^\s)\]>\"']+")
 _SKIP_HOSTS = ("metaculus.com", "mantic.com")
@@ -60,6 +68,12 @@ class Researcher:
     search_model: Model | None = None
     asknews: AskNews | None = None
     fred_api_key: str = ""
+    # Grounded Gemini calls this process may spend, shared by every question. Each question uses up to two.
+    search_budget: int = 10
+    # Keyless news and encyclopedia sources: the fallback when grounding is refused, and in backtests
+    # the only research besides AskNews. Set False to reproduce the earlier baseline.
+    free_news: bool = True
+    _search_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __call__(self, question: Question, full: bool, as_of: datetime | None, today: datetime) -> dict[str, str]:
         """Research sections by source name.
@@ -69,6 +83,8 @@ class Researcher:
         """
         if as_of is not None:
             jobs = {"News archive (AskNews)": lambda: self._asknews_archive(question, as_of)}
+            if self.free_news:
+                jobs["Headlines (Google News)"] = lambda: self._headlines(question, as_of, as_of)
             return self._run(jobs)
         jobs: dict[str, Callable[[], str]] = {
             "Latest news (AskNews)": lambda: self._asknews_latest(question),
@@ -77,12 +93,15 @@ class Researcher:
             "Manifold markets": lambda: self._manifold(question),
             "Polymarket markets": lambda: self._polymarket(question),
         }
+        if self.free_news:
+            jobs["Headlines (Google News)"] = lambda: self._headlines(question, None, today)
+            jobs["Encyclopedia (Wikipedia)"] = lambda: self._wikipedia(question)
         if full:
             jobs["News archive (AskNews)"] = lambda: self._asknews_archive(question, None)
         if question.type in CONTINUOUS:
             jobs["Economic series (FRED)"] = lambda: self._fred(question)
         sections = self._run(jobs)
-        if self.search_model is not None:
+        if self._can_search():
             gaps = self._safe(lambda: self._search(prompts.gap_fill(question, render(sections), today)), "gap fill")
             if gaps:
                 sections["Gap fill (Gemini)"] = gaps
@@ -97,6 +116,9 @@ class Researcher:
     def _safe(job: Callable[[], str], name: str) -> str:
         try:
             return (job() or "").strip()
+        except GroundingRefused as error:  # expected on a free key: the keyless sources cover for it
+            log.info("research source %s skipped: %s", name, error)
+            return ""
         except Exception as error:  # one source failing must not cost the forecast
             log.warning("research source %s failed: %s", name, error)
             return ""
@@ -107,10 +129,60 @@ class Researcher:
     def _asknews_archive(self, question: Question, until: datetime | None) -> str:
         return self.asknews.archive(question.title, until) if self.asknews else ""
 
+    def _can_search(self) -> bool:
+        return (
+            self.search_model is not None
+            and not getattr(self.search_model, "grounding_refused", False)
+            and self.search_budget > 0
+        )
+
     def _search(self, prompt: str) -> str:
-        if self.search_model is None:
-            return ""
+        """One grounded call, taken from the budget shared by every question in this process."""
+        with self._search_lock:
+            if not self._can_search():
+                return ""
+            self.search_budget -= 1
         return self.search_model.complete(prompt, temperature=0.2, search=True).text
+
+    def _headlines(self, question: Question, as_of: datetime | None, today: datetime) -> str:
+        """Recent headlines from Google News RSS (no key). With `as_of` it only sees what came before."""
+        query = f"{keywords(question.title, 8)} after:{today - timedelta(days=NEWS_LOOKBACK_DAYS):%Y-%m-%d}"
+        if as_of is not None:
+            query += f" before:{as_of:%Y-%m-%d}"
+        for attempt in (1, 2):  # a shared runner address is sometimes rate limited for a moment
+            response = self.session.get(
+                GOOGLE_NEWS,
+                params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+                timeout=20,
+                headers={"User-Agent": USER_AGENT},
+            )
+            if response.status_code not in (429, 503) or attempt == 2:
+                break
+            time.sleep(4)
+        response.raise_for_status()
+        return headlines_from_rss(response.text, NEWS_ITEMS)
+
+    def _wikipedia(self, question: Question) -> str:
+        """Introductions of the best-matching Wikipedia pages. Current text, so it never runs in a backtest."""
+        response = self.session.get(
+            WIKIPEDIA,
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": keywords(question.title, 8),
+                "gsrlimit": 2,
+                "prop": "extracts",
+                "exintro": 1,
+                "explaintext": 1,
+                "exchars": 1200,
+                "format": "json",
+            },
+            timeout=20,
+            headers={"User-Agent": USER_AGENT},
+        )
+        response.raise_for_status()
+        pages = sorted((response.json().get("query") or {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
+        return "\n\n".join(f"{page['title']}: {page['extract'].strip()}" for page in pages if page.get("extract"))
 
     def _pages(self, question: Question) -> str:
         text = " ".join((question.resolution_criteria, question.fine_print, question.description))
@@ -172,6 +244,23 @@ class Researcher:
 def keywords(title: str, count: int = 6) -> str:
     words = [w for w in re.findall(r"[\w'-]+", title) if w.lower() not in _STOPWORDS and not w.isdigit()]
     return " ".join(words[:count])
+
+
+def headlines_from_rss(xml_text: str, count: int) -> str:
+    """One line per item: date, title, outlet. Google News titles already end with the outlet name."""
+    lines = []
+    for item in ET.fromstring(xml_text).iter("item"):
+        title = (item.findtext("title") or "").strip()
+        published = item.findtext("pubDate")
+        try:
+            day = f"{parsedate_to_datetime(published):%Y-%m-%d}" if published else "undated"
+        except (TypeError, ValueError):
+            day = "undated"
+        if title:
+            lines.append(f"{day}: {title}")
+        if len(lines) == count:
+            break
+    return "\n".join(lines)
 
 
 def _market_lines(lines: list[str]) -> str:

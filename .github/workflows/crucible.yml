@@ -35,6 +35,8 @@ jobs:
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
           TOURNAMENTS: ${{ vars.CRUCIBLE_TOURNAMENTS }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GEMINI_FALLBACK_MODELS: ${{ vars.GEMINI_FALLBACK_MODELS }}
+          GEMINI_RPM: ${{ vars.GEMINI_RPM }}
         run: |
           if [ -z "$CRUCIBLE_TOKEN" ]; then echo "CRUCIBLE_TOKEN is not set; nothing to do."; exit 0; fi
           python -m charrua_forecaster --platform crucible run

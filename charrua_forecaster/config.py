@@ -11,6 +11,13 @@ def _list(value: str | None, default: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def _fallbacks(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+    """The fallback model list; unset keeps the default and `none` turns the fallbacks off."""
+    if not value:
+        return default
+    return () if value.strip().lower() == "none" else _list(value, "")
+
+
 def _float(env: Mapping[str, str], key: str, default: float) -> float:
     value = env.get(key)
     return float(value) if value not in (None, "") else default
@@ -43,6 +50,16 @@ class Settings:
     full_pipeline_tournaments: tuple[str, ...] = PROFILES["metaculus"]["full_pipeline_tournaments"]
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
+    # Tried in order when the model above has no quota left or is overloaded. Free-tier quotas are per
+    # model (20 requests a day on gemini-3.6-flash), so each model added is more capacity.
+    gemini_fallback_models: tuple[str, ...] = (
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+    )
     openrouter_api_key: str = ""
     frontier_model: str = "anthropic/claude-opus-5.5"
     frontier_max_tokens: int = 6000
@@ -62,6 +79,16 @@ class Settings:
     min_minutes_before_close: float = 8.0
     # A question open this long without a forecast counts as missed by the watchdog.
     missed_after_hours: float = 2.0
+    # Gemini requests per minute this bot sends. The free tier does not publish its limit per model.
+    gemini_rpm: float = 10.0
+    # Grounded Gemini calls per run, shared by every question. The free tier has none, so this only
+    # matters on a key that does.
+    search_budget: int = 10
+    # A run stops starting new questions after this long, so it ends before the workflow timeout.
+    run_budget_minutes: float = 35.0
+    # A question that closes within this many minutes gets a neutral prior if every model run fails;
+    # with more time left it waits for the next run instead of locking in a weak forecast.
+    fallback_minutes: float = 90.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -81,6 +108,7 @@ class Settings:
             uniform_floor=_float(env, "UNIFORM_FLOOR", profile["uniform_floor"]),
             gemini_api_key=env.get("GEMINI_API_KEY", ""),
             gemini_model=env.get("GEMINI_MODEL") or base.gemini_model,
+            gemini_fallback_models=_fallbacks(env.get("GEMINI_FALLBACK_MODELS"), base.gemini_fallback_models),
             openrouter_api_key=env.get("OPENROUTER_API_KEY", ""),
             frontier_model=env.get("FRONTIER_MODEL") or base.frontier_model,
             frontier_max_tokens=int(_float(env, "FRONTIER_MAX_TOKENS", base.frontier_max_tokens)),
@@ -88,4 +116,8 @@ class Settings:
             asknews_client_id=env.get("ASKNEWS_CLIENT_ID", ""),
             asknews_secret=env.get("ASKNEWS_SECRET", ""),
             fred_api_key=env.get("FRED_API_KEY", ""),
+            gemini_rpm=_float(env, "GEMINI_RPM", base.gemini_rpm),
+            search_budget=int(_float(env, "SEARCH_BUDGET", base.search_budget)),
+            run_budget_minutes=_float(env, "RUN_BUDGET_MINUTES", base.run_budget_minutes),
+            fallback_minutes=_float(env, "FALLBACK_MINUTES", base.fallback_minutes),
         )

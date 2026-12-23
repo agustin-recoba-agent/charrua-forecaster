@@ -79,6 +79,27 @@ def test_no_usable_run_raises():
         forecaster(flash("no number")).forecast(question())
 
 
+def test_with_fallback_a_question_where_every_run_fails_gets_the_outside_view_base_rate():
+    model = flash(RuntimeError("429"))
+    result = forecaster(model).forecast(question(), allow_fallback=True)
+    assert result.value == pytest.approx(0.25)  # BASE_RATE says 25%
+    assert result.payload == {"probability_yes": pytest.approx(0.25)}
+    assert "neutral prior" in result.comment and "25%" in result.comment
+
+
+def test_the_fallback_is_flat_for_options_and_a_legal_cdf_for_a_range():
+    mc = forecaster(flash(RuntimeError("down"))).forecast(question("multiple_choice"), allow_fallback=True)
+    assert mc.value == pytest.approx({"Red": 1 / 3, "Green": 1 / 3, "Blue": 1 / 3})
+    ranged = question("numeric")
+    result = forecaster(flash(RuntimeError("down"))).forecast(ranged, allow_fallback=True)
+    numeric.check(result.value, ranged)
+
+
+def test_without_the_base_rate_the_fallback_uses_the_default_prior():
+    model = ScriptedModel("flash", [RuntimeError("down")])
+    assert forecaster(model).forecast(question(), allow_fallback=True).value == pytest.approx(0.35)
+
+
 def test_frontier_runs_only_on_full_questions_with_credit():
     frontier = Frontier(["Probability: 50%"], remaining=40.0)
     result = forecaster(flash("Probability: 30%"), frontier).forecast(question(), full=True)

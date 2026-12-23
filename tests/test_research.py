@@ -1,3 +1,4 @@
+from charrua_forecaster.llm import GroundingRefused
 from charrua_forecaster.research import Researcher, keywords, render
 
 from .fakes import NOW, Response, ScriptedModel, Session, question
@@ -70,6 +71,67 @@ def test_a_failing_source_is_left_out():
     sections = r(question(), False, None, NOW)
     assert "Web search (Gemini)" not in sections and "Gap fill (Gemini)" not in sections
     assert sections["Latest news (AskNews)"] == "fresh news"
+
+
+RSS = (
+    "<rss><channel>"
+    "<item><title>Anthropic ships a model - Reuters</title><pubDate>Tue, 22 Dec 2026 10:00:00 GMT</pubDate></item>"
+    "<item><title>Second story - Wired</title><pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate></item>"
+    "</channel></rss>"
+)
+
+
+def keyless(method, url, kw):
+    if "news.google.com" in url:
+        return Response(text=RSS)
+    if "wikipedia.org" in url:
+        page = {"title": "Rain", "index": 1, "extract": "Rain is water."}
+        return Response(body={"query": {"pages": {"1": page}}})
+    return offline(method, url, kw)
+
+
+class Refused(ScriptedModel):
+    grounding_refused = False
+
+    def complete(self, prompt, temperature, search=False):
+        self.calls.append({"search": search})
+        self.grounding_refused = True
+        raise GroundingRefused("no quota")
+
+
+def test_when_grounding_is_refused_the_keyless_sources_still_give_research():
+    model = Refused("flash", [""])
+    r = Researcher(Session(keyless), model, None)
+    sections = r(question(), False, None, NOW)
+    headlines = sections["Headlines (Google News)"].splitlines()
+    assert headlines == ["2026-12-22: Anthropic ships a model - Reuters", "2026-12-21: Second story - Wired"]
+    assert sections["Encyclopedia (Wikipedia)"] == "Rain: Rain is water."
+    assert "Web search (Gemini)" not in sections and "Gap fill (Gemini)" not in sections
+    assert len(model.calls) == 1  # one refused call; the gap fill never tried
+
+
+def test_the_search_budget_is_shared_by_every_question():
+    model = ScriptedModel("flash", ["facts"])
+    r = Researcher(Session(offline), model, None, search_budget=3)
+    r(question(), False, None, NOW)  # a grounded search and a gap fill: 2 of 3
+    r(question(), False, None, NOW)  # the search takes the last one, the gap fill finds none left
+    assert len(model.calls) == 3 and r.search_budget == 0
+
+
+def test_a_backtest_sees_only_headlines_dated_before_the_replayed_moment():
+    r = Researcher(Session(keyless), None, None)
+    sections = r(question(), False, NOW, NOW)
+    assert list(sections) == ["Headlines (Google News)"]
+    query = r.session.calls[0][2]["params"]["q"]
+    assert "before:2026-12-06" in query and "after:2026-11-06" in query
+    assert Researcher(Session(keyless), None, None, free_news=False)(question(), False, NOW, NOW) == {}
+
+
+def test_a_rate_limited_news_feed_is_retried_once(monkeypatch):
+    monkeypatch.setattr("charrua_forecaster.research.time.sleep", lambda s: None)
+    answers = [Response(429, text="slow down"), Response(text=RSS)]
+    r = Researcher(Session(lambda m, u, kw: answers.pop(0)), None, None)
+    assert r._headlines(question(), None, NOW).startswith("2026-12-22")
 
 
 def test_keywords_and_render():

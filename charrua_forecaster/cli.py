@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import os
+import time
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -13,8 +16,8 @@ import requests
 
 from charrua_forecaster import backtest
 from charrua_forecaster.config import Settings
-from charrua_forecaster.llm import Gemini, OpenRouter
-from charrua_forecaster.pipeline import Forecaster
+from charrua_forecaster.llm import Gemini, GeminiPool, OpenRouter, RateLimiter
+from charrua_forecaster.pipeline import Forecaster, ForecastError
 from charrua_forecaster.platform import SITES, Platform
 from charrua_forecaster.questions import Question
 from charrua_forecaster.research import AskNews, Researcher
@@ -27,12 +30,21 @@ def build_platform(settings: Settings) -> Platform:
     return Platform(SITES[settings.platform], token)
 
 
-def build_forecaster(settings: Settings, frontier: bool = True) -> Forecaster:
+def build_forecaster(settings: Settings, frontier: bool = True, free_news: bool = True) -> Forecaster:
     if not settings.gemini_api_key:
         raise SystemExit("GEMINI_API_KEY is not set")
-    flash = Gemini(settings.gemini_model, settings.gemini_api_key)
+    limiter = RateLimiter(settings.gemini_rpm)
+    names = [settings.gemini_model, *(m for m in settings.gemini_fallback_models if m != settings.gemini_model)]
+    flash = GeminiPool([Gemini(name, settings.gemini_api_key, limiter=limiter) for name in names])
     asknews = AskNews(settings.asknews_client_id, settings.asknews_secret) if settings.asknews_client_id else None
-    researcher = Researcher(requests.Session(), flash, asknews, settings.fred_api_key)
+    researcher = Researcher(
+        requests.Session(),
+        flash,
+        asknews,
+        settings.fred_api_key,
+        search_budget=settings.search_budget,
+        free_news=free_news,
+    )
     # Metaculus donates the frontier credit for its own tournaments only.
     use_frontier = frontier and settings.openrouter_api_key and settings.platform == "metaculus"
     model = None
@@ -58,6 +70,26 @@ def due_questions(platform: Platform, settings: Settings, now: datetime) -> tupl
     return sorted(due, key=lambda q: q.close_time or far), failures
 
 
+def with_discovered_tournaments(platform: Platform, settings: Settings, now: datetime) -> Settings:
+    """Add the bot tournaments that are open now, so a new season needs no variable change.
+
+    MiniBench needs no help: its slug always points at the current round.
+    """
+    try:
+        found = platform.active_bot_tournaments(now)
+    except Exception as error:  # the configured list still works
+        log.warning("cannot look up open bot tournaments: %s", error)
+        return settings
+    new = tuple(slug for slug in found if slug not in settings.tournaments)
+    if new:
+        log.info("also forecasting open bot tournaments: %s", ", ".join(new))
+    return dataclasses.replace(
+        settings,
+        tournaments=settings.tournaments + new,
+        full_pipeline_tournaments=settings.full_pipeline_tournaments + new,
+    )
+
+
 def run(
     settings: Settings,
     platform: Platform,
@@ -67,8 +99,13 @@ def run(
     out: Path | None,
     now: datetime,
     sample: int = 0,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
-    """Forecast due questions, or with `sample`, that many recently closed questions per tournament."""
+    """Forecast due questions, or with `sample`, that many recently closed questions per tournament.
+
+    The run stops starting questions after `run_budget_minutes`; the soonest-closing ones go first, so
+    what it leaves is what has the most time left for the next run.
+    """
     if sample:
         questions = [q for t in settings.tournaments for q in platform.recent_questions(t, sample)]
         failures = 0
@@ -76,9 +113,25 @@ def run(
         questions, failures = due_questions(platform, settings, now)
     log.info("%d questions to forecast", len(questions))
     records = []
-    for question in questions[:limit]:
+    started = clock()
+    budget_seconds = settings.run_budget_minutes * 60
+    selected = questions[:limit]
+    for done, question in enumerate(selected):
+        elapsed = clock() - started
+        if elapsed > budget_seconds:
+            log.warning(
+                "run budget of %g minutes spent; %d questions wait for the next run",
+                settings.run_budget_minutes,
+                len(selected) - done,
+            )
+            break
+        # Close to the deadline a neutral prior beats no forecast; earlier, the next run tries again.
+        soon = now + timedelta(seconds=elapsed, minutes=settings.fallback_minutes)
+        closing = question.close_time is not None and question.close_time <= soon
         try:
-            forecast = forecaster.forecast(question, full=question.tournament in settings.full_pipeline_tournaments)
+            forecast = forecaster.forecast(
+                question, full=question.tournament in settings.full_pipeline_tournaments, allow_fallback=closing
+            )
             if not dry_run:
                 platform.post_forecast(question, forecast.payload)
                 platform.post_comment(question.post_id, forecast.comment)
@@ -91,6 +144,8 @@ def run(
                     "cost_usd": forecast.cost_usd,
                 }
             )
+        except ForecastError as error:  # every run failed and there is time left: retry on the next run
+            log.warning("question %s deferred to the next run: %s", question.url, error)
         except Exception as error:  # one question failing must not stop the others
             log.error("question %s failed: %s", question.url, error)
             failures += 1
@@ -161,6 +216,9 @@ def main(argv: list[str] | None = None) -> int:
         help="only questions that closed after this date (set it after the model cutoff)",
     )
     test.add_argument("--frontier", action="store_true", help="also spend frontier credit")
+    test.add_argument(
+        "--no-free-news", action="store_true", help="leave out the keyless headlines: the baseline before they existed"
+    )
     test.add_argument("--out", type=Path, help="write one scored row per question")
     commands.add_parser("watch", help="exit 1 and list questions left without a forecast")
     snap = commands.add_parser("snapshot", help="write leaderboard standing and credit left")
@@ -175,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
         settings = Settings(**{**settings.__dict__, "tournaments": tuple(args.tournament)})
     now = datetime.now(UTC)
     platform = build_platform(settings)
+    if args.command in ("run", "watch") and settings.platform == "metaculus" and not args.tournament:
+        settings = with_discovered_tournaments(platform, settings, now)
 
     if args.command == "run":
         return run(settings, platform, build_forecaster(settings), args.dry_run, args.limit, args.out, now, args.sample)
@@ -204,6 +264,7 @@ def _backtest(args, settings: Settings, platform: Platform) -> int:
     questions = [q for q in questions if q.close_time and q.close_time >= cutoff][: args.limit]
     if args.save:
         backtest.save(questions, args.save)
-    summary = backtest.run(questions, build_forecaster(settings, frontier=args.frontier), args.out, args.frontier)
+    forecaster = build_forecaster(settings, frontier=args.frontier, free_news=not args.no_free_news)
+    summary = backtest.run(questions, forecaster, args.out, args.frontier)
     print(json.dumps(summary, indent=2))
     return 0 if summary["scored"] else 1

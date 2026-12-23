@@ -5,10 +5,11 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 
 import requests
 
-from charrua_forecaster.questions import Question, parse_post
+from charrua_forecaster.questions import Question, parse_post, parse_time
 
 PAGE_SIZE = 100
 MAX_PAGES = 30
@@ -101,6 +102,21 @@ class Platform:
         boards = self._request("GET", f"/leaderboards/project/{tournament}/").json()
         primary = next((board for board in boards if board.get("is_primary_leaderboard")), boards[0] if boards else {})
         return primary.get("entries", [])
+
+    def active_bot_tournaments(self, now: datetime) -> list[str]:
+        """Slugs of the FutureEval bot tournaments running at `now`."""
+        listing = self._request("GET", "/projects/tournaments/").json()
+        found = []
+        for project in listing.get("results", listing) if isinstance(listing, dict) else listing:
+            start, end = parse_time(project.get("start_date")), parse_time(project.get("close_date"))
+            if (
+                "bot tournament" in (project.get("name") or "").lower()
+                and start is not None
+                and start <= now
+                and (end is None or now <= end)
+            ):
+                found.append(project["slug"])
+        return found
 
     def username(self) -> str:
         return self._request("GET", "/users/me/").json()["username"]

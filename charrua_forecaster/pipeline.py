@@ -8,8 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from charrua_forecaster import aggregate, extract, numeric, prompts
-from charrua_forecaster.comment import render_comment
+from charrua_forecaster import aggregate, extract, fallback, numeric, prompts
+from charrua_forecaster.comment import render_comment, summary
 from charrua_forecaster.config import Settings
 from charrua_forecaster.llm import Model, OpenRouter
 from charrua_forecaster.questions import BINARY, MULTIPLE_CHOICE, Question
@@ -62,10 +62,14 @@ class Forecaster:
         self.frontier = frontier
         self.clock = clock
 
-    def forecast(self, question: Question, full: bool = False, as_of: datetime | None = None) -> Forecast:
+    def forecast(
+        self, question: Question, full: bool = False, as_of: datetime | None = None, allow_fallback: bool = False
+    ) -> Forecast:
         """Research, a blind outside view, an ensemble of runs, then the mean.
 
         `full` adds the archive search and the frontier model. `as_of` replays a past moment.
+        With `allow_fallback`, a question where no run gave a usable answer gets a neutral prior
+        and a comment that says so, instead of an error.
         """
         today = as_of or self.clock()
         try:
@@ -86,11 +90,31 @@ class Forecaster:
             values = [m.value for m in members if m.value is not None]
         if not values:
             errors = "; ".join(f"{m.model}: {m.error}" for m in members)
-            raise ForecastError(f"no run gave a usable forecast ({errors})")
+            if not allow_fallback:
+                raise ForecastError(f"no run gave a usable forecast ({errors})")
+            return self._fallback(question, outside_view, sections, errors)
         value = self._combine(question, values)
         comment = render_comment(question, value, members, outside_view, sections, self.settings.binary_clamp)
         cost = sum(m.cost for m in members)
         return Forecast(question, value, payload(question, value), comment, members, cost)
+
+    def _fallback(self, question: Question, outside_view: str, sections: dict[str, str], errors: str) -> Forecast:
+        value = fallback.prior(question, outside_view, self.settings.binary_clamp, self.settings.mc_floor)
+        log.warning("question %s gets a neutral prior: no usable run (%s)", question.question_id, errors)
+        comment = "\n".join(
+            [
+                f"**Forecast:** {summary(question, value)}",
+                "",
+                "No model run gave a usable answer before this question closes, so this is a neutral prior: "
+                "the outside view's base rate for a yes/no question, otherwise a flat spread over the options "
+                "or the range.",
+                "Research used: " + (", ".join(sections) if sections else "none") + ".",
+                "",
+                "**Outside view:**",
+                outside_view.strip()[:800],
+            ]
+        )
+        return Forecast(question, value, payload(question, value), comment)
 
     def frontier_allowed(self) -> bool:
         """Only on a key with a spending limit (donated credit), and only above the reserve."""
@@ -116,6 +140,7 @@ class Forecaster:
             reply = model.complete(prompt, temperature=temperature)
             member.text = reply.text
             member.cost = reply.cost_usd
+            member.model = reply.model or member.model
             member.value = self._parse(reply.text, question)
         except Exception as error:  # a failed run is dropped; the others still count
             member.error = str(error)[:200]

@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 import pytest
 
 from charrua_forecaster.platform import CRUCIBLE, METACULUS, Platform, PlatformError
@@ -66,6 +68,30 @@ def test_leaderboard_looks_up_a_slug():
     assert session.calls[-1][1] == "https://www.metaculus.com/api/leaderboards/project/33204/"
     client.leaderboard("33121")
     assert session.calls[-1][1].endswith("/leaderboards/project/33121/")
+
+
+def tournament(slug, name, start, end):
+    return {
+        "slug": slug,
+        "name": name,
+        "start_date": f"{start}T00:00:00Z",
+        "close_date": f"{end}T00:00:00Z" if end else None,
+    }
+
+
+def test_open_bot_tournaments_are_found_by_name_and_dates():
+    now = datetime(2027, 1, 7, tzinfo=UTC)
+    listing = {
+        "results": [
+            tournament("fall", "Fall 2026 FutureEval Bot Tournament", "2026-09-28", "2027-01-06"),
+            tournament("spring", "Spring 2027 FutureEval Bot Tournament", "2027-01-05", "2027-05-06"),
+            tournament("later", "Summer 2027 FutureEval Bot Tournament", "2027-05-18", None),
+            tournament("other", "Epoch AI Robotics", "2026-04-24", None),
+        ]
+    }
+    client, session = platform(lambda m, u, kw: Response(body=listing))
+    assert client.active_bot_tournaments(now) == ["spring"]
+    assert session.calls[0][1].endswith("/api/projects/tournaments/")
 
 
 def test_crucible_uses_its_own_host():

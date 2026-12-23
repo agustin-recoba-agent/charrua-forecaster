@@ -1,6 +1,7 @@
 # Forecasts every open question that has no forecast yet.
 # GitHub's own cron often skips runs, so cron-job.org also sends workflow_dispatch every
-# 15 minutes (see README). A run that finds nothing new spends nothing.
+# 15 minutes (see README). A run that finds nothing new spends nothing, and a run stops starting
+# questions after RUN_BUDGET_MINUTES (35 by default), well inside the job timeout.
 name: Forecast
 
 on:
@@ -37,5 +38,7 @@ jobs:
           TOURNAMENTS: ${{ vars.TOURNAMENTS }}
           FULL_PIPELINE_TOURNAMENTS: ${{ vars.FULL_PIPELINE_TOURNAMENTS }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GEMINI_FALLBACK_MODELS: ${{ vars.GEMINI_FALLBACK_MODELS }}
+          GEMINI_RPM: ${{ vars.GEMINI_RPM }}
           FRONTIER_MODEL: ${{ vars.FRONTIER_MODEL }}
         run: python -m charrua_forecaster run
