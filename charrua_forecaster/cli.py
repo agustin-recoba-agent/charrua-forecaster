@@ -21,6 +21,7 @@ from charrua_forecaster.pipeline import Forecaster, ForecastError
 from charrua_forecaster.platform import SITES, Platform
 from charrua_forecaster.questions import Question
 from charrua_forecaster.research import AskNews, Researcher
+from charrua_forecaster.websearch import PageFetcher, SearxngService, WebSearch
 
 log = logging.getLogger("charrua_forecaster")
 
@@ -57,11 +58,17 @@ def build_forecaster(
         cache_dir.mkdir(parents=True, exist_ok=True)
         flash = CachingModel(flash, cache_dir / "answers.jsonl")
     asknews = AskNews(settings.asknews_client_id, settings.asknews_secret) if settings.asknews_client_id else None
+    session = requests.Session()
+    web = None
+    if settings.web_search == "searxng":  # the container only starts when a question needs research
+        web = WebSearch(SearxngService(settings.searxng_url), session, PageFetcher(session))
     researcher = Researcher(
-        requests.Session(),
+        session,
         flash,
         asknews,
         settings.fred_api_key,
+        web=web,
+        gemini_search=settings.web_search == "gemini",
         search_budget=settings.search_budget,
         free_news=free_news,
     )

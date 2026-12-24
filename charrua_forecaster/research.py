@@ -19,6 +19,7 @@ import requests
 from charrua_forecaster import prompts
 from charrua_forecaster.llm import GroundingRefused, Model
 from charrua_forecaster.questions import CONTINUOUS, Question
+from charrua_forecaster.websearch import PageFetcher, WebSearch
 
 log = logging.getLogger(__name__)
 
@@ -68,12 +69,22 @@ class Researcher:
     search_model: Model | None = None
     asknews: AskNews | None = None
     fred_api_key: str = ""
+    # Free web search (SearXNG). The grounded Gemini calls below run only when `gemini_search` is on.
+    web: WebSearch | None = None
+    # Reads the resolution-source pages; built from the session when not given.
+    fetcher: PageFetcher | None = None
     # Grounded Gemini calls this process may spend, shared by every question. Each question uses up to two.
+    # They run only with WEB_SEARCH=gemini, because a free key answers each one with a 429.
+    gemini_search: bool = False
     search_budget: int = 10
     # Keyless news and encyclopedia sources: the fallback when grounding is refused, and in backtests
     # the only research besides AskNews. Set False to reproduce the earlier baseline.
     free_news: bool = True
     _search_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.fetcher is None:
+            self.fetcher = PageFetcher(self.session)
 
     def __call__(self, question: Question, full: bool, as_of: datetime | None, today: datetime) -> dict[str, str]:
         """Research sections by source name.
@@ -88,6 +99,7 @@ class Researcher:
             return self._run(jobs)
         jobs: dict[str, Callable[[], str]] = {
             "Latest news (AskNews)": lambda: self._asknews_latest(question),
+            "Web search (SearXNG)": lambda: self._web(question, today),
             "Web search (Gemini)": lambda: self._search(prompts.search_brief(question, today)),
             "Resolution source pages": lambda: self._pages(question),
             "Manifold markets": lambda: self._manifold(question),
@@ -131,7 +143,8 @@ class Researcher:
 
     def _can_search(self) -> bool:
         return (
-            self.search_model is not None
+            self.gemini_search
+            and self.search_model is not None
             and not getattr(self.search_model, "grounding_refused", False)
             and self.search_budget > 0
         )
@@ -143,6 +156,10 @@ class Researcher:
                 return ""
             self.search_budget -= 1
         return self.search_model.complete(prompt, temperature=0.2, search=True).text
+
+    def _web(self, question: Question, today: datetime) -> str:
+        """Dated web results and the text of the best pages. Live only: the pages can show an outcome."""
+        return self.web.research(web_queries(question.title, today), today) if self.web else ""
 
     def _headlines(self, question: Question, as_of: datetime | None, today: datetime) -> str:
         """Recent headlines from Google News RSS (no key). With `as_of` it only sees what came before."""
@@ -189,7 +206,7 @@ class Researcher:
         urls = [url.rstrip(".,;") for url in _URL.findall(text) if not any(h in url for h in _SKIP_HOSTS)]
         pages = []
         for url in list(dict.fromkeys(urls))[:MAX_PAGES]:
-            body = self._safe(lambda url=url: _page_text(self.session, url), url)
+            body = self._safe(lambda url=url: self.fetcher.text(url), url)
             if body:
                 pages.append(f"{url}\n{body[:PAGE_CHARS]}")
         return "\n\n".join(pages)
@@ -246,6 +263,12 @@ def keywords(title: str, count: int = 6) -> str:
     return " ".join(words[:count])
 
 
+def web_queries(title: str, today: datetime) -> list[str]:
+    """Three searches: the key words, the key words with the month (for the latest news), the full title."""
+    queries = [keywords(title, 10), f"{keywords(title, 6)} latest news {today:%B %Y}", " ".join(title.split()[:16])]
+    return list(dict.fromkeys(q for q in queries if q.strip()))
+
+
 def headlines_from_rss(xml_text: str, count: int) -> str:
     """One line per item: date, title, outlet. Google News titles already end with the outlet name."""
     lines = []
@@ -267,13 +290,6 @@ def _market_lines(lines: list[str]) -> str:
     if not lines:
         return ""
     return "Found by keyword search; check that each market asks the same thing.\n" + "\n".join(lines[:5])
-
-
-def _page_text(session: requests.Session, url: str) -> str:
-    response = session.get(url, timeout=20, headers={"User-Agent": USER_AGENT})
-    response.raise_for_status()
-    html = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", response.text)
-    return re.sub(r"\s+", " ", re.sub(r"(?s)<[^>]+>", " ", html)).strip()
 
 
 def render(sections: dict[str, str]) -> str:

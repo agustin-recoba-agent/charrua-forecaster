@@ -1,5 +1,6 @@
 from charrua_forecaster.llm import GroundingRefused
 from charrua_forecaster.research import Researcher, keywords, render
+from charrua_forecaster.websearch import PageFetcher
 
 from .fakes import NOW, Response, ScriptedModel, Session, question
 
@@ -27,8 +28,19 @@ def offline(method, url, kw):
     return Response(500, text="down")
 
 
+def public_fetcher(session):
+    return PageFetcher(session, resolve=lambda host: ["93.184.216.34"], impersonate=lambda url, timeout: None)
+
+
 def researcher(model=None):
-    return Researcher(Session(offline), model or ScriptedModel("flash", ["searched facts"]), FakeAskNews())
+    session = Session(offline)
+    return Researcher(
+        session,
+        model or ScriptedModel("flash", ["searched facts"]),
+        FakeAskNews(),
+        fetcher=public_fetcher(session),
+        gemini_search=True,
+    )
 
 
 def test_live_research_runs_every_free_source_then_a_gap_fill():
@@ -101,7 +113,7 @@ class Refused(ScriptedModel):
 
 def test_when_grounding_is_refused_the_keyless_sources_still_give_research():
     model = Refused("flash", [""])
-    r = Researcher(Session(keyless), model, None)
+    r = Researcher(Session(keyless), model, None, gemini_search=True)
     sections = r(question(), False, None, NOW)
     headlines = sections["Headlines (Google News)"].splitlines()
     assert headlines == ["2026-12-22: Anthropic ships a model - Reuters", "2026-12-21: Second story - Wired"]
@@ -112,7 +124,7 @@ def test_when_grounding_is_refused_the_keyless_sources_still_give_research():
 
 def test_the_search_budget_is_shared_by_every_question():
     model = ScriptedModel("flash", ["facts"])
-    r = Researcher(Session(offline), model, None, search_budget=3)
+    r = Researcher(Session(offline), model, None, search_budget=3, gemini_search=True)
     r(question(), False, None, NOW)  # a grounded search and a gap fill: 2 of 3
     r(question(), False, None, NOW)  # the search takes the last one, the gap fill finds none left
     assert len(model.calls) == 3 and r.search_budget == 0

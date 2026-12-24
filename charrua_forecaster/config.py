@@ -18,6 +18,13 @@ def _fallbacks(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
     return () if value.strip().lower() == "none" else _list(value, "")
 
 
+def _web_search(value: str | None, default: str) -> str:
+    choice = (value or default).strip().lower()  # an unset repository variable arrives as an empty string
+    if choice not in ("searxng", "gemini", "off"):
+        raise ValueError(f"WEB_SEARCH must be searxng, gemini or off, not {value!r}")
+    return choice
+
+
 def _float(env: Mapping[str, str], key: str, default: float) -> float:
     value = env.get(key)
     return float(value) if value not in (None, "") else default
@@ -91,6 +98,11 @@ class Settings:
     # Grounded Gemini calls per run, shared by every question. The free tier has none, so this only
     # matters on a key that does.
     search_budget: int = 10
+    # Where live web search comes from: "searxng" (a container started on the first question), "gemini"
+    # (grounded Gemini calls; needs a key with grounding quota) or "off".
+    web_search: str = "searxng"
+    # An already running SearXNG to use instead of starting a container.
+    searxng_url: str = ""
     # A run stops starting new questions after this long, so it ends before the workflow timeout.
     run_budget_minutes: float = 35.0
     # A question that closes within this many minutes gets a neutral prior if every model run fails;
@@ -128,6 +140,8 @@ class Settings:
             gemini_timeout=_float(env, "GEMINI_TIMEOUT", base.gemini_timeout),
             gemini_retry_budget=_float(env, "GEMINI_RETRY_BUDGET", base.gemini_retry_budget),
             search_budget=int(_float(env, "SEARCH_BUDGET", base.search_budget)),
+            web_search=_web_search(env.get("WEB_SEARCH"), base.web_search),
+            searxng_url=env.get("SEARXNG_URL", ""),
             run_budget_minutes=_float(env, "RUN_BUDGET_MINUTES", base.run_budget_minutes),
             fallback_minutes=_float(env, "FALLBACK_MINUTES", base.fallback_minutes),
         )

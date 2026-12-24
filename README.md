@@ -13,12 +13,12 @@ It is a cut-down fork of [nostreambot](https://github.com/No-Stream/metaculus-bo
 3. Research, in parallel. Each source is free and optional, and a failing source is left out:
    - AskNews latest news (1 call), plus the AskNews archive (5 calls) on full-pipeline tournaments;
    - Google News headlines from the last 30 days (RSS, no key) and the introductions of the best-matching Wikipedia pages;
-   - Gemini Flash with Google Search grounding, only on a key that has grounding quota (see below);
+   - web search through SearXNG: 3 queries a question, dated snippets and the text of the top 3 pages (see [Web search](#web-search));
    - the pages the resolution criteria link to;
    - Manifold and Polymarket prices found by keyword search;
    - FRED series for questions with a numeric answer, when a FRED key is set.
 
-   One more grounded Gemini pass then looks for the facts the research lacks.
+   Gemini Flash with Google Search grounding, and a gap-fill pass after it, run only with `WEB_SEARCH=gemini`, on a key that has grounding quota.
 4. Forecast. Three Flash runs at temperatures 0.3, 0.7 and 1.0 read the question, the outside view and the research. They reason about the time left, the status quo and a scenario for each outcome. On full-pipeline tournaments one frontier model on OpenRouter joins them. Answers on a scale, dates included, are nine percentiles from 2.5 to 97.5, joined into a CDF with PCHIP, with the outer tails widened by 25%.
 5. Aggregate. A plain mean. A binary forecast is then weighted 60% with 50% for the rest (`BINARY_SHRINK`, see [Calibration backtest](#calibration-backtest)) and clamped to 3% to 97%, and every multiple-choice option gets at least 1%. Nothing is extremized. When binary or multiple-choice runs differ by more than 30 points, two more Flash runs join the mean.
 6. Post. The forecast goes up first, then one private comment with the forecast, the outside view and each run's reasoning.
@@ -27,16 +27,28 @@ A run that fails on one question logs it and goes on to the next. The run then e
 
 ### Free-tier behavior
 
-- Search grounding has no quota on the free Gemini tier for Gemini 3 and newer: every grounded call answers 429. The bot tries one grounded call, notes the refusal for the rest of the run, and relies on the headline and Wikipedia sources. A key with grounding quota is used as before, up to `SEARCH_BUDGET` grounded calls per run, shared by every question.
+- Search grounding has no quota on the free Gemini tier for Gemini 3 and newer: every grounded call answers 429. So grounded Gemini calls are off by default and web search comes from SearXNG instead. With `WEB_SEARCH=gemini` the bot tries one grounded call, notes a refusal for the rest of the run, and uses up to `SEARCH_BUDGET` grounded calls per run, shared by every question, on a key that has quota.
 - Gemini does not publish free-tier limits per model (they show only in the AI Studio rate-limit page), so requests are spaced by `GEMINI_RPM` (default 10 a minute) and a call that gets a 429 waits the server's `retryDelay` when there is one. A call gives up after 150 seconds of retrying, and one HTTP request after 120 seconds. A daily-quota 429 is not retried: later calls in the run fail at once.
 - Free-tier quotas count per model, so `GEMINI_MODEL` is the first choice and `GEMINI_FALLBACK_MODELS` (default `gemini-3.7-flash`, `gemini-3.8-flash`, `gemini-3.5-flash`, `gemini-3.1-flash-lite`, `gemini-3-flash-preview`, `gemini-3.5-flash-lite`; `none` turns them off) take over when a model has no daily quota left or stays overloaded. Each comment names the model behind every run.
 - A run stops starting questions after `RUN_BUDGET_MINUTES` (default 35) and leaves the rest, soonest-closing last, to the next run.
 - If every model run fails, a question that closes within `FALLBACK_MINUTES` (default 90) gets a neutral prior and a comment that says so: the outside view's base rate for a yes/no question (35% when there is none), otherwise a flat spread. A question with more time left waits for the next run.
 - Each run also adds any FutureEval bot tournament that is open now (found by name and dates through the API), so a new season needs no variable change. MiniBench needs none either: the project id `minibench` always points at the current round. Each round has its questions open for 3 hours each, mostly in its first days, so a run every 10 to 15 minutes matters.
 
+### Web search
+
+Research includes live web search through [SearXNG](https://github.com/searxng/searxng), an open-source metasearch engine (AGPL-3.0, run as its own container, so none of its code is in this package). The design follows the local sharp-search MCP server: SearXNG on loopback, queried over its JSON API.
+
+- `research.py` sends 3 queries a question (the key words, the key words with the month, the full title). `websearch.py` merges the results in turn, drops repeats and metaculus.com, and lists up to 8 with the date the engine gave, or `undated`. The snippets usually carry a date of their own.
+- It then reads the top 3 pages that load, 800 characters each, under a 30 second limit. A page that answers 401, 403, 429 or 503 is tried again with a browser TLS fingerprint (`curl_cffi`). The same fetcher reads the resolution-source pages.
+- The fetcher refuses every address that is not public, redirect hops included: loopback, private ranges, link-local (the cloud metadata address), non-http schemes and ports other than 80 and 443. A name is resolved before the request, so a DNS server that changes its answer between the check and the request is not covered; the bot holds no secret that a runner address could reach.
+- The container is the image pinned by digest in `websearch.py`, published on `127.0.0.1` only. It starts on the first question that needs research, so a run with nothing to forecast never starts it (a start takes 7 to 12 seconds on a runner). One failed start is remembered and not retried in that run. The run then uses the other sources.
+- A failed search never stops a forecast. Page text is quoted as data: the forecast and gap-fill prompts fence the research and tell the model to ignore instructions inside it.
+- Measured on 2026-12-24 from three GitHub Actions runners, with 10 queries from real question titles: every query returned 24 to 32 results (10 of 10 useful, three times). Google CSE and Yahoo answered on every run. DuckDuckGo answered on one run and was refused on two. Brave is removed because it returns relative redirect links. If the engines refuse a runner, `WEB_SEARCH=off` or a `SEARXNG_URL` that points at another instance are the fallbacks.
+- A before-and-after run on three open or just-closed questions from a runner: the web section added 4,000 to 5,000 characters a question and took 1 to 20 seconds. The Praxis closing-price question had only headlines and one linked page before. It now has a price-history page with the daily closes up to the day of the run.
+
 ## Spending rules
 
-- Gemini Flash runs on a free Google AI Studio key. The bot never needs a paid key: grounding is optional.
+- Gemini Flash runs on a free Google AI Studio key. The bot never needs a paid key: web search runs on SearXNG, and grounding is optional.
 - The frontier model runs only on an OpenRouter key that has a spending limit, which is how Metaculus hands out donated credit. A key without a limit could be personal money, so the bot does not use it. The bot stops calling the frontier model when less than `FRONTIER_RESERVE_USD` (default 5) is left. `FRONTIER_MAX_TOKENS` (default 6,000) caps each answer.
 - The frontier model never runs on Crucible: Metaculus donates that credit for its own tournaments.
 - Paid search services such as Exa are not used.
@@ -63,7 +75,7 @@ python -m charrua_forecaster watch       # list questions open 2 hours or more w
 GEMINI_API_KEY=... python -m charrua_forecaster --platform crucible run --dry-run --sample 5 --out sample.json
 ```
 
-The backtest replays each question at its open time (or at `as_of`, when a question file sets one). Its only research is the AskNews archive and Google News headlines dated before that moment (`--no-free-news` leaves the headlines out), so no source can show the outcome. Choose `--closed-after` after the model's training cutoff, or the model may already know the answer. It prints the mean Brier score and a log score scaled so that a coin flip scores 0 and a confident right answer 100.
+The backtest replays each question at its open time (or at `as_of`, when a question file sets one). Its only research is the AskNews archive and Google News headlines dated before that moment (`--no-free-news` leaves the headlines out), so no source can show the outcome. Web search never runs in a backtest, because a live search can show how the question resolved (a test checks this). Choose `--closed-after` after the model's training cutoff, or the model may already know the answer. It prints the mean Brier score and a log score scaled so that a coin flip scores 0 and a confident right answer 100.
 
 Sources for the backtest:
 
@@ -130,7 +142,7 @@ The result is evidence that the bot is overconfident, not that it has no skill. 
 What still holds the bot back, as measured on 2026-12-23:
 
 - The free Gemini tier allows 20 requests a day for each model (`gemini-3.6-flash`, quota id `GenerateRequestsPerDayPerProjectPerModel-FreeTier`), and `gemini-3.1-flash-lite` allows 15 a minute. A question uses 4 to 6 requests. The fallback models (next section) add capacity, but the free tier is about 20 to 25 questions a day at best. A MiniBench round has about 60 questions over 2.5 days, so a busy day can leave questions to the neutral prior.
-- Search grounding has no quota on the free tier for Gemini 3 and newer. Research relies on the keyless headlines and Wikipedia, which give headlines and no page text.
+- Search grounding has no quota on the free tier for Gemini 3 and newer, so the bot does not call it. Web search comes from SearXNG (see [Web search](#web-search)). If the container cannot start, research falls back to the keyless headlines and Wikipedia, which give headlines and no page text.
 - There is no AskNews access and no donated OpenRouter credit, so there is no archive search and no frontier model.
 - A read timeout or a 5xx on the Metaculus API is retried with backoff (4 tries), for reads and the forecast post. A comment is repeated only when the server cannot have acted (a connect timeout, a 429 or a 503), so it is never posted twice.
 - GitHub's cron delivers a fraction of the scheduled runs (2 of about 12 expected in the first two hours after launch). The cron-job.org trigger in the owner steps is not set up yet.
@@ -162,7 +174,9 @@ Variables (repository variables in GitHub):
 | `BINARY_SHRINK` | `0.6` | Weight of the model mean on a binary question; the rest goes to 50%. `1` turns it off |
 | `GEMINI_RPM` | `10` | Most Gemini requests sent per minute |
 | `GEMINI_TIMEOUT`, `GEMINI_RETRY_BUDGET` | `120`, `150` | Seconds one Gemini HTTP call may take, and how long one call may spend retrying. Backtests on a busy model raise both |
-| `SEARCH_BUDGET` | `10` | Grounded Gemini calls per run, shared by all questions |
+| `WEB_SEARCH` | `searxng` | `searxng` for the free search below, `gemini` for grounded Gemini calls (needs grounding quota), `off` for neither |
+| `SEARXNG_URL` | (empty) | An already running SearXNG to use instead of starting a container |
+| `SEARCH_BUDGET` | `10` | Grounded Gemini calls per run with `WEB_SEARCH=gemini`, shared by all questions |
 | `RUN_BUDGET_MINUTES` | `35` | A run starts no new question after this long |
 | `FALLBACK_MINUTES` | `90` | A question closing this soon gets a neutral prior if every model run fails |
 
@@ -241,6 +255,7 @@ About 30 minutes. Use a personal e-mail address.
 |---|---|
 | `charrua_forecaster/pipeline.py` | Outside view, ensemble, mean, comment: one question in, one forecast out |
 | `charrua_forecaster/research.py` | The free sources and the gap-fill pass |
+| `charrua_forecaster/websearch.py` | SearXNG on demand, the search client and the page fetcher that refuses private addresses |
 | `charrua_forecaster/llm.py` | Gemini and OpenRouter clients: rate limiter, bounded backoff, grounding and daily-quota flags |
 | `charrua_forecaster/fallback.py` | The neutral prior for a closing question when no run works |
 | `charrua_forecaster/numeric.py` | Percentiles to a CDF the platform accepts |

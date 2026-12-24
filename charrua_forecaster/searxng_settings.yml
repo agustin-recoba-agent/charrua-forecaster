@@ -1,0 +1,23 @@
+# Settings for the SearXNG container that websearch.py starts. Only the bot reaches it, over loopback,
+# so only JSON output is on. The secret key comes from the SEARXNG_SECRET variable.
+use_default_settings:
+  engines:
+    # Brave answers with relative redirect links instead of result URLs.
+    remove:
+      - brave
+      - brave.images
+      - brave.videos
+      - brave.news
+general:
+  instance_name: charrua-forecaster
+server:
+  limiter: false
+  image_proxy: false
+  bind_address: "0.0.0.0"
+search:
+  formats:
+    - json
+engines:
+  # An extra general engine for when the default ones refuse a query.
+  - name: yahoo
+    disabled: false
