@@ -35,6 +35,7 @@ class Frontier(ScriptedModel):
 
 
 def forecaster(model, frontier=None, research=None, **settings):
+    settings.setdefault("binary_shrink", 1.0)  # most tests read the plain mean; one test covers the default
     return Forecaster(model, research or Research(), Settings(**settings), frontier, clock=lambda: NOW)
 
 
@@ -44,6 +45,13 @@ def test_binary_is_the_clamped_mean_of_three_runs():
     assert result.value == pytest.approx(0.3)
     assert result.payload == {"probability_yes": pytest.approx(0.3)}
     assert sorted(call["temperature"] for call in model.calls[1:]) == [0.3, 0.7, 1.0]
+
+
+def test_binary_default_pulls_the_mean_toward_half():
+    assert Settings().binary_shrink == 0.6
+    result = forecaster(flash("Probability: 90%"), binary_shrink=Settings().binary_shrink).forecast(question())
+    assert result.value == pytest.approx(0.74)
+    assert "weighted 60% with 50% for the rest" in result.comment
 
 
 def test_outside_view_is_written_blind_and_fed_to_the_runs():

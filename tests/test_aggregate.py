@@ -10,6 +10,12 @@ def test_binary_mean_is_clamped():
     assert aggregate.binary([0.2, 0.4], (0.03, 0.97)) == pytest.approx(0.3)
 
 
+def test_binary_shrinks_toward_half_before_the_clamp():
+    assert aggregate.binary([0.9, 0.9], (0.03, 0.97), shrink=0.6) == pytest.approx(0.74)
+    assert aggregate.binary([0.1], (0.03, 0.97), shrink=0.0) == pytest.approx(0.5)
+    assert aggregate.binary([1.0], (0.03, 0.97), shrink=0.6) == pytest.approx(0.8)
+
+
 def test_multiple_choice_floor_and_sum():
     result = aggregate.multiple_choice([{"A": 1.0, "B": 0.0}, {"A": 0.9, "B": 0.1}], floor=0.01)
     assert sum(result.values()) == pytest.approx(1.0)

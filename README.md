@@ -2,7 +2,7 @@
 
 A forecasting bot for the Metaculus FutureEval bot tournaments and MiniBench. For each open question it gathers research from free sources, writes an outside view before reading any news, asks three Gemini Flash runs and one frontier model for a forecast, posts the plain mean with clamped tails, and leaves one comment with the reasoning. It runs unattended on GitHub Actions. The same core forecasts Mantic's Crucible tournaments, which run on a fork of the Metaculus platform; see [Crucible](#crucible).
 
-Status: live since 2026-12-23 as the Metaculus bot `charrua_forecaster-bot`, run by GitHub Actions in its own public repository. Crucible is built but has no token yet. See [Limits](#limits) for what still holds the bot back.
+Status: live since 2026-12-23 as the Metaculus bot `charrua_forecaster-bot`, run by GitHub Actions in its own public repository. The free-tier fixes below were deployed the same day (commit 24bb47f). The first scheduled Forecast run on that commit finished without error, found no open question to forecast and so did not exercise the model pool; the pool and the headline research were checked by a local dry run instead. Crucible is built but has no token yet. See [Limits](#limits) for what still holds the bot back.
 
 It is a cut-down fork of [nostreambot](https://github.com/No-Stream/metaculus-bot) (MIT, 9th, 10th and 14th in the last three FutureEval seasons). The pipeline shape, the platform's CDF rules, the Crucible differences and the extra cron-job.org trigger come from there. The code here is new and small: about 1,250 lines of Python against about 250,000 upstream. See [LICENSE](LICENSE) for both copyright lines.
 
@@ -20,7 +20,7 @@ It is a cut-down fork of [nostreambot](https://github.com/No-Stream/metaculus-bo
 
    One more grounded Gemini pass then looks for the facts the research lacks.
 4. Forecast. Three Flash runs at temperatures 0.3, 0.7 and 1.0 read the question, the outside view and the research. They reason about the time left, the status quo and a scenario for each outcome. On full-pipeline tournaments one frontier model on OpenRouter joins them. Answers on a scale, dates included, are nine percentiles from 2.5 to 97.5, joined into a CDF with PCHIP, with the outer tails widened by 25%.
-5. Aggregate. A plain mean, then binary forecasts are clamped to 3% to 97%, and every multiple-choice option gets at least 1%. Nothing is extremized. When binary or multiple-choice runs differ by more than 30 points, two more Flash runs join the mean.
+5. Aggregate. A plain mean. A binary forecast is then weighted 60% with 50% for the rest (`BINARY_SHRINK`, see [Calibration backtest](#calibration-backtest)) and clamped to 3% to 97%, and every multiple-choice option gets at least 1%. Nothing is extremized. When binary or multiple-choice runs differ by more than 30 points, two more Flash runs join the mean.
 6. Post. The forecast goes up first, then one private comment with the forecast, the outside view and each run's reasoning.
 
 A run that fails on one question logs it and goes on to the next. The run then exits with an error so the failure shows in the Actions list.
@@ -63,7 +63,7 @@ python -m charrua_forecaster watch       # list questions open 2 hours or more w
 GEMINI_API_KEY=... python -m charrua_forecaster --platform crucible run --dry-run --sample 5 --out sample.json
 ```
 
-The backtest replays each question at its open time. Its only research is the AskNews archive and Google News headlines dated before that moment (`--no-free-news` leaves the headlines out), so no source can show the outcome. Choose `--closed-after` after the model's training cutoff, or the model may already know the answer. It prints the mean Brier score and a log score scaled so that a coin flip scores 0 and a confident right answer 100.
+The backtest replays each question at its open time (or at `as_of`, when a question file sets one). Its only research is the AskNews archive and Google News headlines dated before that moment (`--no-free-news` leaves the headlines out), so no source can show the outcome. Choose `--closed-after` after the model's training cutoff, or the model may already know the answer. It prints the mean Brier score and a log score scaled so that a coin flip scores 0 and a confident right answer 100.
 
 Sources for the backtest:
 
@@ -86,6 +86,45 @@ The paired Brier difference is -0.067, with a 95% bootstrap interval of -0.158 t
 
 Repeat it with `backtest --source file --file <questions.jsonl> --closed-after 2026-10-15`, once with and once with `--no-free-news`. Save the question set with `--save` so both arms read the same questions.
 
+### Calibration backtest
+
+Measured on 2026-12-23 and 2026-12-24. The question: does any simple change make the binary forecast better than the present bot, and does anything beat a constant 50%?
+
+```sh
+python -m charrua_forecaster dataset --closed-after 2026-10-15 --min-traders 10 --min-days 2 --out-dir DIR
+GEMINI_API_KEY=... GEMINI_MODEL=<model> python -m charrua_forecaster backtest --source file \
+  --file DIR/tuning.jsonl --closed-after 2026-10-15 --limit 1000 --workers 2 --cache DIR/cache --out DIR/rows_tuning.jsonl
+# the same for holdout.jsonl, then:
+python -m charrua_forecaster calibrate --tuning DIR/rows_tuning.jsonl --holdout DIR/rows_holdout.jsonl
+```
+
+- Questions: 225 resolved Manifold yes/no markets that closed after 2026-10-15, with at least 10 traders, a life of 2 to 150 days, no markets about the creator, the site or a game (a title filter) and at most 2 markets per title opening. Each is replayed 20% into its life, with the Google News headlines before that moment and the market price just before it. They were split by close date, 112 for tuning and 113 for the holdout, before any model ran. The free quota then forced a fixed subsample (every question whose index in its part is not 2 modulo 3): 75 tuning and 76 holdout questions.
+- Model: `gemma-4-26b-a4b-it`, not a Flash model. The free Flash models have 20 to about 250 requests a day, shared with the live bot, and a single backtest pass needs about 650. The live bot does not use Gemma, so the test took nothing from it. The pipeline is the live one: an outside view and three runs, no grounding and no AskNews. Every answer is cached (`--cache`), so no request is sent twice.
+- Gemma refused many calls (503 on high demand), so rows without an outside view or with fewer than three runs were rerun up to six times and then dropped: 71 of 75 tuning rows and 51 of 76 holdout rows are complete. The dropped rows are those that kept failing, so they are not a random sample.
+- A change's weight was fitted on the tuning rows only. Each candidate was then scored once on the holdout, against the present bot and against a constant 50%. The interval is a 95% paired bootstrap of the mean Brier difference (10,000 resamples). A negative difference favours the candidate.
+
+| Candidate | Weight | Tuning Brier | Holdout Brier | Holdout minus present bot | Holdout minus 50% |
+|---|---|---|---|---|---|
+| Constant 50% | | 0.250 | 0.250 | -0.093 (-0.180 to -0.009) | 0 |
+| Present bot (mean of three runs) | | 0.222 | 0.343 | 0 | +0.093 (+0.009 to +0.180) |
+| Median in place of the mean | | 0.224 | 0.345 | +0.002 (-0.006 to +0.010) | +0.095 (+0.010 to +0.182) |
+| Shrink toward the outside view's base rate | 1.0 | 0.222 | 0.343 | 0 | +0.093 |
+| Shrink toward 50% | 0.6 | 0.208 | 0.280 | -0.063 (-0.098 to -0.029) | +0.030 (-0.020 to +0.083) |
+| Anchor on the market price | 0.6 | 0.212 | 0.269 | -0.074 (-0.116 to -0.036) | +0.019 (-0.040 to +0.080) |
+
+Holdout sample: 51 questions, 64.7% resolved Yes (tuning: 71 questions, 47.9%). Lower Brier is better.
+
+What it shows:
+
+- **No change beats 50%.** The present bot is worse than a constant 50% on the holdout, and the interval excludes zero. The best candidates are not distinguishable from 50% (their intervals include zero) and none is below it.
+- **Kept: shrink toward 50% with weight 0.6** (`BINARY_SHRINK`). It beat the present bot on the holdout by 0.063 with an interval that excludes zero. The reason is the one the 2026-12-23 backtest hinted at: the three runs are too confident and, here, too low (mean forecast 0.36 on a set that resolved 48% to 65% Yes).
+- Not kept: the median (no effect), the outside view's base rate as the target (the fit chose weight 1.0, so it changes nothing; 13 of 71 tuning outside views gave no readable base rate) and the stricter outside-view prompt (`prompts.base_rate_strict`, `--strict-outside-view`), which was not run for lack of quota.
+- The market anchor is also better than the present bot, but it is **not kept**. Here the anchor is the price of the same Manifold market, which is information a Metaculus question does not come with. A live version would need a similar market to exist and to be matched, and nothing here measures that. The code (`calibration.market_anchor`) is there to repeat the test with a matched market.
+
+Read it with care. The test model is not the live model, and the holdout has 51 questions. The Yes rate drifts from 48% to 65% between the parts, which moves every score. Manifold markets are not Metaculus questions: Metaculus bot tournaments resolve Yes less often, which would favour a bot that leans No.
+
+The result is evidence that the bot is overconfident, not that it has no skill. A forecaster that cannot beat 50% cannot win a prize. Keep the bot running on MiniBench only to collect real scores. Stop it if its first two weeks of resolved questions score below the community baseline, and test again with the live model when its quota allows.
+
 ## Limits
 
 What still holds the bot back, as measured on 2026-12-23:
@@ -93,6 +132,7 @@ What still holds the bot back, as measured on 2026-12-23:
 - The free Gemini tier allows 20 requests a day for each model (`gemini-3.6-flash`, quota id `GenerateRequestsPerDayPerProjectPerModel-FreeTier`), and `gemini-3.1-flash-lite` allows 15 a minute. A question uses 4 to 6 requests. The fallback models (next section) add capacity, but the free tier is about 20 to 25 questions a day at best. A MiniBench round has about 60 questions over 2.5 days, so a busy day can leave questions to the neutral prior.
 - Search grounding has no quota on the free tier for Gemini 3 and newer. Research relies on the keyless headlines and Wikipedia, which give headlines and no page text.
 - There is no AskNews access and no donated OpenRouter credit, so there is no archive search and no frontier model.
+- A read timeout or a 5xx on the Metaculus API is retried with backoff (4 tries), for reads and the forecast post. A comment is repeated only when the server cannot have acted (a connect timeout, a 429 or a 503), so it is never posted twice.
 - GitHub's cron delivers a fraction of the scheduled runs (2 of about 12 expected in the first two hours after launch). The cron-job.org trigger in the owner steps is not set up yet.
 
 ## Configuration
@@ -119,7 +159,9 @@ Variables (repository variables in GitHub):
 | `GEMINI_MODEL` | `gemini-3.8-flash` | The Flash model id on Google AI Studio |
 | `FRONTIER_MODEL` | `anthropic/claude-opus-5.5` | The OpenRouter model id |
 | `GEMINI_FALLBACK_MODELS` | see below | Comma-separated models tried in order after `GEMINI_MODEL` |
+| `BINARY_SHRINK` | `0.6` | Weight of the model mean on a binary question; the rest goes to 50%. `1` turns it off |
 | `GEMINI_RPM` | `10` | Most Gemini requests sent per minute |
+| `GEMINI_TIMEOUT`, `GEMINI_RETRY_BUDGET` | `120`, `150` | Seconds one Gemini HTTP call may take, and how long one call may spend retrying. Backtests on a busy model raise both |
 | `SEARCH_BUDGET` | `10` | Grounded Gemini calls per run, shared by all questions |
 | `RUN_BUDGET_MINUTES` | `35` | A run starts no new question after this long |
 | `FALLBACK_MINUTES` | `90` | A question closing this soon gets a neutral prior if every model run fails |
@@ -204,7 +246,8 @@ About 30 minutes. Use a personal e-mail address.
 | `charrua_forecaster/numeric.py` | Percentiles to a CDF the platform accepts |
 | `charrua_forecaster/platform.py` | Metaculus and Crucible API client |
 | `charrua_forecaster/config.py` | Settings and the per-platform defaults |
-| `charrua_forecaster/backtest.py` | Replays resolved questions and scores the forecasts |
-| `charrua_forecaster/cli.py` | `run`, `backtest`, `watch` and `snapshot` |
+| `charrua_forecaster/backtest.py` | Replays resolved questions and scores the forecasts; builds and splits the Manifold question set |
+| `charrua_forecaster/calibration.py` | Fits and scores candidate changes on saved backtest rows, with bootstrap intervals |
+| `charrua_forecaster/cli.py` | `run`, `backtest`, `dataset`, `calibrate`, `watch` and `snapshot` |
 
 `pipeline.Forecaster` takes the platform-free `Question` and returns the payload and comment, so a Crucible bot reuses it with `--platform crucible` and its own tournament slug.

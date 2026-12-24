@@ -19,9 +19,13 @@ def summary(question: Question, value) -> str:
     return f"median {mid}, 90% interval {low} to {high}"
 
 
-def render_comment(question: Question, value, members, outside_view: str, sections: dict[str, str], clamp) -> str:
+def render_comment(
+    question: Question, value, members, outside_view: str, sections: dict[str, str], clamp, shrink: float = 1.0
+) -> str:
     used = [m for m in members if m.value is not None]
     method = f"clamped to {clamp[0]:.0%}-{clamp[1]:.0%}." if question.type == BINARY else "with a floor on every bin."
+    if question.type == BINARY and shrink < 1.0:
+        method = f"weighted {shrink:.0%} with 50% for the rest, {method}"
     lines = [
         f"**Forecast:** {summary(question, value)}",
         "",

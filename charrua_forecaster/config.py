@@ -69,6 +69,9 @@ class Settings:
     asknews_secret: str = ""
     fred_api_key: str = ""
     binary_clamp: tuple[float, float] = (0.03, 0.97)
+    # Weight of the model mean on a binary question; the rest goes to 50%. 0.6 was fitted on the tuning part of
+    # the 2026-12 backtest and scored better than 1.0 on its holdout (see the README).
+    binary_shrink: float = 0.6
     mc_floor: float = 0.01
     # A binary or option spread above this adds two more Flash runs.
     disagreement_threshold: float = 0.30
@@ -81,6 +84,10 @@ class Settings:
     missed_after_hours: float = 2.0
     # Gemini requests per minute this bot sends. The free tier does not publish its limit per model.
     gemini_rpm: float = 10.0
+    # Seconds one Gemini HTTP call may take, and how long one call may spend retrying. Backtests on a
+    # busy model raise both; the live bot keeps the defaults.
+    gemini_timeout: float = 120.0
+    gemini_retry_budget: float = 150.0
     # Grounded Gemini calls per run, shared by every question. The free tier has none, so this only
     # matters on a key that does.
     search_budget: int = 10
@@ -116,7 +123,10 @@ class Settings:
             asknews_client_id=env.get("ASKNEWS_CLIENT_ID", ""),
             asknews_secret=env.get("ASKNEWS_SECRET", ""),
             fred_api_key=env.get("FRED_API_KEY", ""),
+            binary_shrink=_float(env, "BINARY_SHRINK", base.binary_shrink),
             gemini_rpm=_float(env, "GEMINI_RPM", base.gemini_rpm),
+            gemini_timeout=_float(env, "GEMINI_TIMEOUT", base.gemini_timeout),
+            gemini_retry_budget=_float(env, "GEMINI_RETRY_BUDGET", base.gemini_retry_budget),
             search_budget=int(_float(env, "SEARCH_BUDGET", base.search_budget)),
             run_budget_minutes=_float(env, "RUN_BUDGET_MINUTES", base.run_budget_minutes),
             fallback_minutes=_float(env, "FALLBACK_MINUTES", base.fallback_minutes),

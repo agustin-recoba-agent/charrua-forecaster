@@ -1,12 +1,13 @@
-"""Combining member forecasts: a plain mean, then clamps. No extremizing."""
+"""Combining member forecasts: a plain mean, a pull toward 50% on binary questions, then clamps."""
 
 from __future__ import annotations
 
 import numpy as np
 
 
-def binary(values: list[float], clamp: tuple[float, float]) -> float:
-    return float(np.clip(np.mean(values), *clamp))
+def binary(values: list[float], clamp: tuple[float, float], shrink: float = 1.0) -> float:
+    """The mean, pulled toward 50% by `shrink` (1 keeps it, 0 gives 50%), then clamped."""
+    return float(np.clip(shrink * np.mean(values) + (1.0 - shrink) * 0.5, *clamp))
 
 
 def multiple_choice(members: list[dict[str, float]], floor: float) -> dict[str, float]:

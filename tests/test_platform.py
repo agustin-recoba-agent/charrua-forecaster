@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
+import requests
 
 from charrua_forecaster.platform import CRUCIBLE, METACULUS, Platform, PlatformError
 
@@ -98,3 +99,53 @@ def test_crucible_uses_its_own_host():
     session = Session(lambda m, u, kw: Response(body={"results": [], "next": None}))
     Platform(CRUCIBLE, "t", session=session).open_questions("series-2")
     assert session.calls[0][1] == "https://competitions.mantic.com/api/posts/"
+
+
+def flaky(first, then):
+    """An answer function that raises or returns each item of `first`, then `then`."""
+    queue = list(first)
+
+    def answer(method, url, kw):
+        item = queue.pop(0) if queue else then
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    return answer
+
+
+def test_a_read_timeout_is_retried_on_reads_and_on_the_forecast_post():
+    client, session = platform(
+        flaky(
+            [requests.ReadTimeout("slow"), Response(502, text="gateway")], Response(body={"results": [], "next": None})
+        )
+    )
+    assert client.open_questions("x") == []
+    assert len(session.calls) == 3
+    client, session = platform(
+        flaky([requests.ReadTimeout("slow"), requests.ConnectionError("reset")], Response(body={}))
+    )
+    client.post_forecast(question(), {"probability_yes": 0.3})
+    assert len(session.calls) == 3
+
+
+def test_timeouts_give_up_after_the_last_try_with_a_platform_error():
+    client, session = platform(flaky([], requests.ReadTimeout("slow")))
+    with pytest.raises(PlatformError, match="failed after 4 tries"):
+        client.open_questions("x")
+    assert len(session.calls) == 4
+
+
+def test_a_comment_is_never_repeated_after_a_read_timeout_or_a_server_error():
+    for failure in (requests.ReadTimeout("slow"), Response(500, text="boom"), requests.ConnectionError("reset")):
+        client, session = platform(flaky([failure], Response(body={})))
+        with pytest.raises(PlatformError):
+            client.post_comment(1, "why")
+        assert len(session.calls) == 1
+
+
+def test_a_comment_is_repeated_when_the_server_cannot_have_acted():
+    for failure in (requests.ConnectTimeout("no route"), Response(503, text="busy"), Response(429, text="slow")):
+        client, session = platform(flaky([failure], Response(body={})))
+        client.post_comment(1, "why")
+        assert len(session.calls) == 2

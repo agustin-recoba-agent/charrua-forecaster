@@ -14,6 +14,7 @@ from charrua_forecaster.questions import Question, parse_post, parse_time
 PAGE_SIZE = 100
 MAX_PAGES = 30
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+SAFE_STATUSES = {429, 503}  # the server refused the call before acting on it
 
 
 @dataclass(frozen=True)
@@ -49,14 +50,31 @@ class Platform:
         self.sleep = sleep
         self.tries = tries
 
-    def _request(self, method: str, path: str, **kwargs) -> requests.Response:
+    def _request(self, method: str, path: str, repeatable: bool = True, **kwargs) -> requests.Response:
+        """One API call, retried with backoff on timeouts, connection errors and 429/5xx.
+
+        With `repeatable=False` (a comment, which would show twice) only failures where the server cannot
+        have acted are retried: a connect timeout and 429 or 503. A read timeout or a 500 is raised.
+        """
         url = f"{self.site.api}{path}"
+        statuses = RETRY_STATUSES if repeatable else SAFE_STATUSES
         for attempt in range(1, self.tries + 1):
-            response = self.session.request(method, url, timeout=60, **kwargs)
-            if response.status_code < 400:
-                return response
-            if response.status_code not in RETRY_STATUSES or attempt == self.tries:
-                raise PlatformError(f"{method} {url} -> {response.status_code}: {response.text[:300]}")
+            try:
+                response = self.session.request(method, url, timeout=(10, 60), **kwargs)
+            except requests.ConnectTimeout as error:  # the request never left: safe to repeat
+                failure = error
+            except (requests.Timeout, requests.ConnectionError) as error:
+                if not repeatable:
+                    raise PlatformError(f"{method} {url} -> {type(error).__name__}, not repeated") from error
+                failure = error
+            else:
+                if response.status_code < 400:
+                    return response
+                if response.status_code not in statuses:
+                    raise PlatformError(f"{method} {url} -> {response.status_code}: {response.text[:300]}")
+                failure = PlatformError(f"{method} {url} -> {response.status_code}: {response.text[:300]}")
+            if attempt == self.tries:
+                raise PlatformError(f"{method} {url} failed after {attempt} tries: {str(failure)[:300]}") from failure
             self.sleep(5 * 2**attempt)
         raise AssertionError("unreachable")
 
@@ -93,7 +111,7 @@ class Platform:
 
     def post_comment(self, post_id: int, text: str) -> None:
         body = {"on_post": post_id, "text": text, "is_private": True, "included_forecast": True}
-        self._request("POST", "/comments/create/", json=body)
+        self._request("POST", "/comments/create/", repeatable=False, json=body)
 
     def leaderboard(self, tournament: str) -> list[dict]:
         """Leaderboard entries; the endpoint takes a project id, so a slug is looked up first."""

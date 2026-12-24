@@ -17,6 +17,7 @@ from charrua_forecaster.research import render
 
 log = logging.getLogger(__name__)
 
+OUTSIDE_VIEW_MISSING = "(not available)"
 FLASH_TEMPERATURES = (0.3, 0.7, 1.0)
 EXTRA_TEMPERATURES = (0.5, 0.9)
 FRONTIER_TEMPERATURE = 0.5
@@ -45,6 +46,7 @@ class Forecast:
     comment: str
     members: list[Member] = field(default_factory=list)
     cost_usd: float = 0.0
+    outside_view: str = ""
 
 
 class Forecaster:
@@ -55,12 +57,14 @@ class Forecaster:
         settings: Settings,
         frontier: OpenRouter | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        strict_outside_view: bool = False,
     ) -> None:
         self.flash = flash
         self.research = research
         self.settings = settings
         self.frontier = frontier
         self.clock = clock
+        self.strict_outside_view = strict_outside_view
 
     def forecast(
         self, question: Question, full: bool = False, as_of: datetime | None = None, allow_fallback: bool = False
@@ -73,10 +77,11 @@ class Forecaster:
         """
         today = as_of or self.clock()
         try:
-            outside_view = self.flash.complete(prompts.base_rate(question, today), temperature=0.3).text
+            ask = prompts.base_rate_strict if self.strict_outside_view else prompts.base_rate
+            outside_view = self.flash.complete(ask(question, today), temperature=0.3).text
         except Exception as error:  # the runs can still forecast without it
             log.warning("outside view for question %s failed: %s", question.question_id, error)
-            outside_view = "(not available)"
+            outside_view = OUTSIDE_VIEW_MISSING
         sections = self.research(question, full, as_of, today)
         prompt = prompts.forecast(question, render(sections), outside_view, today)
         runs = [(self.flash, t) for t in FLASH_TEMPERATURES]
@@ -94,9 +99,11 @@ class Forecaster:
                 raise ForecastError(f"no run gave a usable forecast ({errors})")
             return self._fallback(question, outside_view, sections, errors)
         value = self._combine(question, values)
-        comment = render_comment(question, value, members, outside_view, sections, self.settings.binary_clamp)
+        comment = render_comment(
+            question, value, members, outside_view, sections, self.settings.binary_clamp, self.settings.binary_shrink
+        )
         cost = sum(m.cost for m in members)
-        return Forecast(question, value, payload(question, value), comment, members, cost)
+        return Forecast(question, value, payload(question, value), comment, members, cost, outside_view)
 
     def _fallback(self, question: Question, outside_view: str, sections: dict[str, str], errors: str) -> Forecast:
         value = fallback.prior(question, outside_view, self.settings.binary_clamp, self.settings.mc_floor)
@@ -156,7 +163,7 @@ class Forecaster:
 
     def _combine(self, question: Question, values: list) -> float | dict | list:
         if question.type == BINARY:
-            return aggregate.binary(values, self.settings.binary_clamp)
+            return aggregate.binary(values, self.settings.binary_clamp, self.settings.binary_shrink)
         if question.type == MULTIPLE_CHOICE:
             return aggregate.multiple_choice(values, self.settings.mc_floor)
         return numeric.legal(aggregate.continuous(values), question, self.settings.uniform_floor)

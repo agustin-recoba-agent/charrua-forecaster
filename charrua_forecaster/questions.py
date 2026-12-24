@@ -46,6 +46,9 @@ class Question:
     resolution: str | None = None
     already_forecast: bool = False
     tournament: str = ""
+    # Backtests only: the moment replayed (default: the open time) and the market price just before it.
+    as_of: datetime | None = None
+    market_prob: float | None = None
 
     @property
     def text(self) -> str:

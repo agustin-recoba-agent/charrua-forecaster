@@ -14,9 +14,9 @@ from pathlib import Path
 
 import requests
 
-from charrua_forecaster import backtest
+from charrua_forecaster import backtest, calibration
 from charrua_forecaster.config import Settings
-from charrua_forecaster.llm import Gemini, GeminiPool, OpenRouter, RateLimiter
+from charrua_forecaster.llm import CachingModel, Gemini, GeminiPool, OpenRouter, RateLimiter
 from charrua_forecaster.pipeline import Forecaster, ForecastError
 from charrua_forecaster.platform import SITES, Platform
 from charrua_forecaster.questions import Question
@@ -30,12 +30,32 @@ def build_platform(settings: Settings) -> Platform:
     return Platform(SITES[settings.platform], token)
 
 
-def build_forecaster(settings: Settings, frontier: bool = True, free_news: bool = True) -> Forecaster:
+def build_forecaster(
+    settings: Settings,
+    frontier: bool = True,
+    free_news: bool = True,
+    cache_dir: Path | None = None,
+    strict_outside_view: bool = False,
+) -> Forecaster:
     if not settings.gemini_api_key:
         raise SystemExit("GEMINI_API_KEY is not set")
     limiter = RateLimiter(settings.gemini_rpm)
     names = [settings.gemini_model, *(m for m in settings.gemini_fallback_models if m != settings.gemini_model)]
-    flash = GeminiPool([Gemini(name, settings.gemini_api_key, limiter=limiter) for name in names])
+    flash = GeminiPool(
+        [
+            Gemini(
+                name,
+                settings.gemini_api_key,
+                limiter=limiter,
+                timeout=settings.gemini_timeout,
+                retry_budget=settings.gemini_retry_budget,
+            )
+            for name in names
+        ]
+    )
+    if cache_dir:  # every answer is kept, so a rerun never repeats a request
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        flash = CachingModel(flash, cache_dir / "answers.jsonl")
     asknews = AskNews(settings.asknews_client_id, settings.asknews_secret) if settings.asknews_client_id else None
     researcher = Researcher(
         requests.Session(),
@@ -50,7 +70,9 @@ def build_forecaster(settings: Settings, frontier: bool = True, free_news: bool 
     model = None
     if use_frontier:
         model = OpenRouter(settings.frontier_model, settings.openrouter_api_key, settings.frontier_max_tokens)
-    return Forecaster(flash, researcher, settings, model)
+    if cache_dir:
+        researcher = backtest.CachingResearch(researcher, cache_dir / "research.jsonl")
+    return Forecaster(flash, researcher, settings, model, strict_outside_view=strict_outside_view)
 
 
 def due_questions(platform: Platform, settings: Settings, now: datetime) -> tuple[list[Question], int]:
@@ -220,6 +242,20 @@ def main(argv: list[str] | None = None) -> int:
         "--no-free-news", action="store_true", help="leave out the keyless headlines: the baseline before they existed"
     )
     test.add_argument("--out", type=Path, help="write one scored row per question")
+    test.add_argument("--workers", type=int, default=1, help="questions replayed at the same time")
+    test.add_argument("--cache", type=Path, help="folder that keeps every model answer and research section")
+    test.add_argument("--strict-outside-view", action="store_true", help="use the stricter outside-view prompt")
+    data = commands.add_parser("dataset", help="collect resolved Manifold questions and split them by close date")
+    data.add_argument("--closed-after", type=date.fromisoformat, required=True)
+    data.add_argument("--min-traders", type=int, default=20)
+    data.add_argument("--min-days", type=float, default=3.0)
+    data.add_argument("--holdout-fraction", type=float, default=0.5)
+    data.add_argument("--out-dir", type=Path, required=True)
+    calib = commands.add_parser("calibrate", help="fit candidate changes on tuning rows, score them on the holdout")
+    calib.add_argument("--tuning", type=Path, required=True, help="rows written by backtest --out")
+    calib.add_argument("--holdout", type=Path, required=True)
+    calib.add_argument("--strict-tuning", type=Path)
+    calib.add_argument("--strict-holdout", type=Path)
     commands.add_parser("watch", help="exit 1 and list questions left without a forecast")
     snap = commands.add_parser("snapshot", help="write leaderboard standing and credit left")
     snap.add_argument("--out", type=Path, required=True)
@@ -236,6 +272,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("run", "watch") and settings.platform == "metaculus" and not args.tournament:
         settings = with_discovered_tournaments(platform, settings, now)
 
+    if args.command == "dataset":
+        return _dataset(args)
+    if args.command == "calibrate":
+        return _calibrate(args)
     if args.command == "run":
         return run(settings, platform, build_forecaster(settings), args.dry_run, args.limit, args.out, now, args.sample)
     if args.command == "backtest":
@@ -264,7 +304,37 @@ def _backtest(args, settings: Settings, platform: Platform) -> int:
     questions = [q for q in questions if q.close_time and q.close_time >= cutoff][: args.limit]
     if args.save:
         backtest.save(questions, args.save)
-    forecaster = build_forecaster(settings, frontier=args.frontier, free_news=not args.no_free_news)
-    summary = backtest.run(questions, forecaster, args.out, args.frontier)
+    forecaster = build_forecaster(
+        settings,
+        frontier=args.frontier,
+        free_news=not args.no_free_news,
+        cache_dir=args.cache,
+        strict_outside_view=args.strict_outside_view,
+    )
+    summary = backtest.run(questions, forecaster, args.out, args.frontier, args.workers)
     print(json.dumps(summary, indent=2))
     return 0 if summary["scored"] else 1
+
+
+def _dataset(args) -> int:
+    """Write every question, then the tuning and holdout files, before any model runs."""
+    questions = backtest.manifold_dataset(requests.Session(), args.closed_after, args.min_traders, args.min_days)
+    tuning, holdout = backtest.split_by_date(questions, args.holdout_fraction)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    backtest.save(questions, args.out_dir / "all.jsonl")
+    backtest.save(tuning, args.out_dir / "tuning.jsonl")
+    backtest.save(holdout, args.out_dir / "holdout.jsonl")
+    print(json.dumps({"questions": len(questions), "tuning": len(tuning), "holdout": len(holdout)}))
+    return 0 if questions else 1
+
+
+def _calibrate(args) -> int:
+    extra = {}
+    if args.strict_tuning and args.strict_holdout:
+        extra["stricter outside view"] = (
+            calibration.load_rows(args.strict_tuning),
+            calibration.load_rows(args.strict_holdout),
+        )
+    report = calibration.evaluate(calibration.load_rows(args.tuning), calibration.load_rows(args.holdout), extra)
+    print(json.dumps(report, indent=2))
+    return 0

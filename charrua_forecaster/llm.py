@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import threading
 import time
@@ -71,16 +73,18 @@ def _post_with_retry(
     tries=4,
     limiter: RateLimiter | None = None,
     clock: Callable[[], float] = time.monotonic,
+    timeout: float = REQUEST_TIMEOUT,
+    budget: float = RETRY_BUDGET,
     **kwargs,
 ) -> dict:
-    """POST with a bounded backoff: it honours the server's retry hint and gives up after RETRY_BUDGET seconds."""
+    """POST with a bounded backoff: it honours the server's retry hint and gives up after `budget` seconds."""
     started = clock()
     for attempt in range(1, tries + 1):
         if limiter:
             limiter.wait()
         status, detail = None, ""
         try:
-            response = session.post(url, timeout=REQUEST_TIMEOUT, **kwargs)
+            response = session.post(url, timeout=timeout, **kwargs)
         except (requests.Timeout, requests.ConnectionError) as error:
             detail = f"{type(error).__name__}: {str(error)[:200]}"
         else:
@@ -93,7 +97,7 @@ def _post_with_retry(
                 raise LlmError(f"{url} -> {status}: {detail}", status)
         hint = _RETRY_HINT.search(detail if status is None else response.text)
         delay = min(float(hint.group(1)) + 1 if hint else 5.0 * 2**attempt, MAX_WAIT)
-        if attempt == tries or clock() - started + delay > RETRY_BUDGET:
+        if attempt == tries or clock() - started + delay > budget:
             raise LlmError(f"{url} -> {status or 'no answer'}: {detail}", status)
         sleep(delay)
     raise AssertionError("unreachable")
@@ -111,8 +115,12 @@ class Gemini:
         session=None,
         sleep: Callable[[float], None] = time.sleep,
         limiter: RateLimiter | None = None,
+        timeout: float = REQUEST_TIMEOUT,
+        retry_budget: float = RETRY_BUDGET,
     ):
         self.name = model
+        self.timeout = timeout
+        self.retry_budget = retry_budget
         self.api_key = api_key
         self.session = session or requests.Session()
         self.sleep = sleep
@@ -140,6 +148,8 @@ class Gemini:
                 # A refused grounded call has no quota to wait for, so it is tried once.
                 tries=1 if search else 4,
                 limiter=self.limiter,
+                timeout=self.timeout,
+                budget=self.retry_budget,
                 headers={"x-goog-api-key": self.api_key},
                 json=body,
             )
@@ -192,6 +202,48 @@ class GeminiPool:
         if search:
             raise GroundingRefused("no model in the pool can ground")
         raise QuotaExhausted("every Gemini model failed or has no quota left: " + "; ".join(failures))
+
+
+class CachingModel:
+    """Wraps a model and keeps every answer in a JSON-lines file, so a repeated prompt is never sent twice.
+
+    The key is the model name, the temperature and the prompt. A failed call is not stored.
+    """
+
+    def __init__(self, inner: Model, path) -> None:
+        self.inner = inner
+        self.name = inner.name
+        self.path = path
+        self.hits = 0
+        self.misses = 0
+        self._lock = threading.Lock()
+        self._answers: dict[str, dict] = {}
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    self._answers[row["key"]] = row
+
+    @property
+    def grounding_refused(self) -> bool:
+        return getattr(self.inner, "grounding_refused", False)
+
+    def complete(self, prompt: str, temperature: float, search: bool = False) -> Reply:
+        key = hashlib.sha256(f"{self.name}|{temperature}|{search}|{prompt}".encode()).hexdigest()
+        with self._lock:
+            cached = self._answers.get(key)
+            if cached:
+                self.hits += 1
+        if cached:
+            return Reply(cached["text"], model=cached["model"])
+        reply = self.inner.complete(prompt, temperature, search)
+        row = {"key": key, "model": reply.model or self.name, "temperature": temperature, "text": reply.text}
+        with self._lock:
+            self.misses += 1
+            self._answers[key] = row
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row) + "\n")
+        return reply
 
 
 class OpenRouter:

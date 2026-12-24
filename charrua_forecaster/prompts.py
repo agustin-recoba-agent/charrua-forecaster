@@ -34,6 +34,25 @@ question itself says. Do not guess at recent news. Answer in at most 150 words a
 line: "Base rate: <your estimate>"."""
 
 
+def base_rate_strict(question: Question, today: datetime) -> str:
+    """A stricter outside view: several reference classes with counts, and a distrust of the framing."""
+    return f"""{_FRAME}
+
+Before reading any news, estimate an outside view for this question.
+
+{question.text}
+
+{_when(question, today)}
+
+Question writers tend to ask about events that sound plausible, yet most such events do not happen
+inside a short window. Follow these steps:
+1. Name three different reference classes for this kind of question.
+2. For each class, give how many similar cases you can recall and how many resolved Yes.
+3. Take the middle of the three rates. Move away from it only for a fact stated in the question.
+4. Do not use any news and do not trust how the question is worded.
+Answer in at most 200 words and end with one line: "Base rate: <your estimate>"."""
+
+
 def search_brief(question: Question, today: datetime) -> str:
     return f"""Search the web for the facts a forecaster needs for this question.
 
