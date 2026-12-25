@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ PAGE_SIZE = 100
 MAX_PAGES = 30
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 SAFE_STATUSES = {429, 503}  # the server refused the call before acting on it
+PULSE_NAME = re.compile(r"market pulse challenge \d{2}q[1-4]")
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,7 @@ class Platform:
             self.session.headers["Authorization"] = f"Token {token}"
         self.sleep = sleep
         self.tries = tries
+        self._tournament_listing = None  # one listing serves every lookup of a run
 
     def _request(self, method: str, path: str, repeatable: bool = True, **kwargs) -> requests.Response:
         """One API call, retried with backoff on timeouts, connection errors and 429/5xx.
@@ -123,12 +126,21 @@ class Platform:
 
     def active_bot_tournaments(self, now: datetime) -> list[str]:
         """Slugs of the FutureEval bot tournaments running at `now`."""
-        listing = self._request("GET", "/projects/tournaments/").json()
+        return self._active_tournaments(now, lambda name: "bot tournament" in name)
+
+    def active_pulse_tournaments(self, now: datetime) -> list[str]:
+        """Slugs of the Market Pulse Challenge editions running at `now`, found by name and dates."""
+        return self._active_tournaments(now, lambda name: PULSE_NAME.search(name) is not None)
+
+    def _active_tournaments(self, now: datetime, wanted: Callable[[str], bool]) -> list[str]:
+        if self._tournament_listing is None:
+            self._tournament_listing = self._request("GET", "/projects/tournaments/").json()
+        listing = self._tournament_listing
         found = []
         for project in listing.get("results", listing) if isinstance(listing, dict) else listing:
             start, end = parse_time(project.get("start_date")), parse_time(project.get("close_date"))
             if (
-                "bot tournament" in (project.get("name") or "").lower()
+                wanted((project.get("name") or "").lower())
                 and start is not None
                 and start <= now
                 and (end is None or now <= end)

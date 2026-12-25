@@ -149,3 +149,46 @@ def test_a_comment_is_repeated_when_the_server_cannot_have_acted():
         client, session = platform(flaky([failure], Response(body={})))
         client.post_comment(1, "why")
         assert len(session.calls) == 2
+
+
+def test_market_pulse_editions_are_found_by_name_and_dates_and_the_listing_is_read_once():
+    listing = {
+        "results": [
+            {
+                "slug": "market-pulse-26q4",
+                "name": "Market Pulse Challenge 26Q4",
+                "start_date": "2026-10-07T17:00:00Z",
+                "close_date": "2027-01-06T18:00:00Z",
+            },
+            {
+                "slug": "market-pulse-26q3",
+                "name": "Market Pulse Challenge 26Q3",
+                "start_date": "2026-07-08T21:00:00Z",
+                "close_date": "2026-10-06T00:00:00Z",
+            },
+            {
+                "slug": "market-pulse-27q1",
+                "name": "Market Pulse Challenge 27Q1",
+                "start_date": "2027-01-07T17:00:00Z",
+                "close_date": "2027-04-07T00:00:00Z",
+            },
+            {
+                "slug": "spring",
+                "name": "Spring AIB bot tournament",
+                "start_date": "2026-12-01T00:00:00Z",
+                "close_date": None,
+            },
+            {
+                "slug": "market-pulse-notes",
+                "name": "Market Pulse notes",
+                "start_date": "2026-01-01T00:00:00Z",
+                "close_date": None,
+            },
+        ]
+    }
+    client, session = platform(lambda m, u, kw: Response(body=listing))
+    now = datetime(2026, 12, 24, tzinfo=UTC)
+    assert client.active_pulse_tournaments(now) == ["market-pulse-26q4"]
+    assert client.active_bot_tournaments(now) == ["spring"]
+    assert len(session.calls) == 1
+    assert client.active_pulse_tournaments(datetime(2027, 1, 8, tzinfo=UTC)) == ["market-pulse-27q1"]

@@ -17,10 +17,11 @@ dependencies = [
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [tool.setuptools]
-packages = ["charrua_forecaster"]
+packages = ["charrua_forecaster", "charrua_forecaster.pulse"]
 
 [tool.setuptools.package-data]
 charrua_forecaster = ["searxng_settings.yml"]
+"charrua_forecaster.pulse" = ["data/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

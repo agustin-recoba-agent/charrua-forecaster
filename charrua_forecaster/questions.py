@@ -45,6 +45,9 @@ class Question:
     close_time: datetime | None = None
     resolution: str | None = None
     already_forecast: bool = False
+    # When our standing forecast was made and its values (the CDF, or [1 - p, p] for binary); None if unknown.
+    my_forecast_time: datetime | None = None
+    my_forecast_values: tuple[float, ...] = ()
     tournament: str = ""
     # Backtests only: the moment replayed (default: the open time) and the market price just before it.
     as_of: datetime | None = None
@@ -99,6 +102,18 @@ def parse_time(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _forecast_time(value) -> datetime | None:
+    """A forecast's start time: Unix seconds on the Metaculus API, an ISO string elsewhere; None if neither."""
+    if isinstance(value, bool) or value in (None, ""):
+        return None
+    if isinstance(value, int | float):
+        return datetime.fromtimestamp(value, tz=UTC)
+    try:
+        return parse_time(str(value))
+    except ValueError:
+        return None
+
+
 def parse_post(post: dict, site_url: str, tournament: str = "") -> list[Question]:
     """The forecastable questions in one post: one for a plain post, one per subquestion for a group."""
     url = f"{site_url}/questions/{post['id']}/"
@@ -125,6 +140,7 @@ def _parsed(members, post, url, tournament, shared) -> list[Question]:
         scaling = raw.get("scaling") or {}
         inbound = scaling.get("inbound_outcome_count") or raw.get("inbound_outcome_count")
         my_forecasts = raw.get("my_forecasts") or {}
+        latest = my_forecasts.get("latest") or {}
         questions.append(
             Question(
                 post_id=int(post["id"]),
@@ -151,7 +167,9 @@ def _parsed(members, post, url, tournament, shared) -> list[Question]:
                 open_time=parse_time(raw.get("open_time") or post.get("open_time")),
                 close_time=parse_time(raw.get("scheduled_close_time") or post.get("scheduled_close_time")),
                 resolution=None if raw.get("resolution") is None else str(raw["resolution"]),
-                already_forecast=bool(my_forecasts.get("latest")),
+                already_forecast=bool(latest),
+                my_forecast_time=_forecast_time(latest.get("start_time")),
+                my_forecast_values=tuple(float(v) for v in latest.get("forecast_values") or ()),
                 tournament=tournament,
             )
         )

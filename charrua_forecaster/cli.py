@@ -19,6 +19,10 @@ from charrua_forecaster.config import Settings
 from charrua_forecaster.llm import CachingModel, Gemini, GeminiPool, OpenRouter, RateLimiter
 from charrua_forecaster.pipeline import Forecaster, ForecastError
 from charrua_forecaster.platform import SITES, Platform
+from charrua_forecaster.pulse import backtest as pulse_backtest
+from charrua_forecaster.pulse import data as pulse_data
+from charrua_forecaster.pulse.forecaster import PulseForecaster
+from charrua_forecaster.pulse.schedule import update_due, worth_posting
 from charrua_forecaster.questions import Question
 from charrua_forecaster.research import AskNews, Researcher
 from charrua_forecaster.websearch import PageFetcher, SearxngService, WebSearch
@@ -82,8 +86,19 @@ def build_forecaster(
     return Forecaster(flash, researcher, settings, model, strict_outside_view=strict_outside_view)
 
 
+def build_pulse(settings: Settings) -> PulseForecaster | None:
+    """The statistical forecaster for Market Pulse questions, or None when the mode is off."""
+    if not settings.pulse or settings.platform != "metaculus":
+        return None
+    return PulseForecaster(pulse_data.LiveData(), kinds=settings.pulse_kinds, normal_kinds=settings.pulse_normal_kinds)
+
+
 def due_questions(platform: Platform, settings: Settings, now: datetime) -> tuple[list[Question], int]:
-    """Open questions without our forecast that can still be answered, soonest close first."""
+    """Open questions that can still be answered, soonest close first.
+
+    Those are the ones without our forecast and, in a Market Pulse tournament only, the ones with a forecast
+    that are inside the update window (see `pulse.schedule`).
+    """
     found: dict[int, Question] = {}
     failures = 0
     for tournament in settings.tournaments:
@@ -94,28 +109,41 @@ def due_questions(platform: Platform, settings: Settings, now: datetime) -> tupl
             log.error("cannot list tournament %s: %s", tournament, error)
             failures += 1
     soonest = now + timedelta(minutes=settings.min_minutes_before_close)
-    due = [q for q in found.values() if not q.already_forecast and (q.close_time is None or q.close_time > soonest)]
+    due = [
+        q
+        for q in found.values()
+        if (not q.already_forecast or update_due(q, settings, now)) and (q.close_time is None or q.close_time > soonest)
+    ]
     far = datetime.max.replace(tzinfo=UTC)
     return sorted(due, key=lambda q: q.close_time or far), failures
 
 
 def with_discovered_tournaments(platform: Platform, settings: Settings, now: datetime) -> Settings:
-    """Add the bot tournaments that are open now, so a new season needs no variable change.
+    """Add the bot tournaments and Market Pulse editions that are open now, so a new season needs no variable change.
 
-    MiniBench needs no help: its slug always points at the current round.
+    MiniBench needs no help: its slug always points at the current round. A Market Pulse edition joins the
+    list but not the full pipeline: its questions use the statistical forecasters, or the Flash runs.
     """
     try:
         found = platform.active_bot_tournaments(now)
     except Exception as error:  # the configured list still works
         log.warning("cannot look up open bot tournaments: %s", error)
-        return settings
+        found = []
+    try:
+        pulse = platform.active_pulse_tournaments(now) if settings.pulse else []
+    except Exception as error:
+        log.warning("cannot look up open Market Pulse tournaments: %s", error)
+        pulse = []
     new = tuple(slug for slug in found if slug not in settings.tournaments)
-    if new:
-        log.info("also forecasting open bot tournaments: %s", ", ".join(new))
+    new_pulse = tuple(slug for slug in pulse if slug not in settings.tournaments)
+    if new or new_pulse:
+        log.info("also forecasting open tournaments: %s", ", ".join(new + new_pulse))
     return dataclasses.replace(
         settings,
-        tournaments=settings.tournaments + new,
+        tournaments=settings.tournaments + new + new_pulse,
         full_pipeline_tournaments=settings.full_pipeline_tournaments + new,
+        pulse_tournaments=settings.pulse_tournaments
+        + tuple(s for s in new_pulse if s not in settings.pulse_tournaments),
     )
 
 
@@ -129,6 +157,7 @@ def run(
     now: datetime,
     sample: int = 0,
     clock: Callable[[], float] = time.monotonic,
+    pulse: PulseForecaster | None = None,
 ) -> int:
     """Forecast due questions, or with `sample`, that many recently closed questions per tournament.
 
@@ -158,9 +187,16 @@ def run(
         soon = now + timedelta(seconds=elapsed, minutes=settings.fallback_minutes)
         closing = question.close_time is not None and question.close_time <= soon
         try:
-            forecast = forecaster.forecast(
-                question, full=question.tournament in settings.full_pipeline_tournaments, allow_fallback=closing
-            )
+            moment = now + timedelta(seconds=elapsed)
+            forecast = _pulse_forecast(pulse, settings, question, moment)
+            if question.already_forecast and not sample:  # an update: only a statistical forecast with news counts
+                if forecast is None or not worth_posting(question, forecast, settings):
+                    log.info("no update for %s", question.url)
+                    continue
+            elif forecast is None:
+                forecast = forecaster.forecast(
+                    question, full=question.tournament in settings.full_pipeline_tournaments, allow_fallback=closing
+                )
             if not dry_run:
                 platform.post_forecast(question, forecast.payload)
                 platform.post_comment(question.post_id, forecast.comment)
@@ -171,6 +207,8 @@ def run(
                     "payload": forecast.payload,
                     "comment": forecast.comment,
                     "cost_usd": forecast.cost_usd,
+                    "made_at": moment.isoformat(),
+                    "update": question.already_forecast and not sample,
                 }
             )
         except ForecastError as error:  # every run failed and there is time left: retry on the next run
@@ -181,6 +219,17 @@ def run(
     if out:
         out.write_text(json.dumps(records, indent=2), encoding="utf-8")
     return 1 if failures else 0
+
+
+def _pulse_forecast(pulse: PulseForecaster | None, settings: Settings, question: Question, moment: datetime):
+    """The statistical forecast of a Market Pulse question, or None: not one, not recognised, or its data failed."""
+    if pulse is None or not settings.is_pulse(question.tournament):
+        return None
+    try:
+        return pulse.forecast(question, moment)
+    except Exception as error:  # the model pipeline can still answer a new question
+        log.warning("statistical forecast of %s failed: %s", question.url, error)
+        return None
 
 
 def missed(platform: Platform, settings: Settings, now: datetime) -> list[Question]:
@@ -264,6 +313,17 @@ def main(argv: list[str] | None = None) -> int:
     calib.add_argument("--strict-tuning", type=Path)
     calib.add_argument("--strict-holdout", type=Path)
     commands.add_parser("watch", help="exit 1 and list questions left without a forecast")
+    commands.add_parser("pulse-sources", help="check that every Market Pulse data source answers from here")
+    pulse_fetch = commands.add_parser("pulse-data", help="save the Market Pulse price and earnings history")
+    pulse_fetch.add_argument("--out-dir", type=Path, required=True)
+    pulse_test = commands.add_parser("pulse-backtest", help="score the statistical forecasters on rebuilt questions")
+    pulse_test.add_argument("--data", type=Path, required=True, help="a folder written by pulse-data")
+    pulse_test.add_argument("--out", type=Path, help="write the report as JSON")
+    pulse_test.add_argument("--workers", type=int, default=1, help="question groups scored at the same time")
+    pulse_real = commands.add_parser("pulse-real", help="score the forecasters on questions with published results")
+    pulse_real.add_argument("--published", type=Path, required=True, help="the file of published results")
+    pulse_real.add_argument("--data", type=Path, required=True, help="a folder written by pulse-data")
+    pulse_real.add_argument("--out", type=Path)
     snap = commands.add_parser("snapshot", help="write leaderboard standing and credit left")
     snap.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -279,12 +339,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("run", "watch") and settings.platform == "metaculus" and not args.tournament:
         settings = with_discovered_tournaments(platform, settings, now)
 
+    if args.command == "pulse-sources":
+        return _pulse_sources()
+    if args.command == "pulse-data":
+        return _pulse_data(args)
+    if args.command == "pulse-backtest":
+        return _pulse_backtest(args)
+    if args.command == "pulse-real":
+        return _pulse_real(args)
     if args.command == "dataset":
         return _dataset(args)
     if args.command == "calibrate":
         return _calibrate(args)
     if args.command == "run":
-        return run(settings, platform, build_forecaster(settings), args.dry_run, args.limit, args.out, now, args.sample)
+        return run(
+            settings,
+            platform,
+            build_forecaster(settings),
+            args.dry_run,
+            args.limit,
+            args.out,
+            now,
+            args.sample,
+            pulse=build_pulse(settings),
+        )
     if args.command == "backtest":
         return _backtest(args, settings, platform)
     if args.command == "watch":
@@ -295,6 +373,52 @@ def main(argv: list[str] | None = None) -> int:
     record = snapshot(platform, settings, now)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def _pulse_sources() -> int:
+    """Fetch every source into a scratch folder and print one line each; exit 1 if any failed."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        status = pulse_data.fetch_all(Path(folder), pulse_data.PANEL_SYMBOLS[:6])
+        live = pulse_data.LiveData()
+        for symbol in ("NVDA", "AAPL"):
+            try:
+                row = live.consensus(symbol)
+                status[f"consensus:{symbol}"] = (
+                    f"ok {row.eps_mean} for quarter ending {row.quarter_end}" if row else "none"
+                )
+            except Exception as error:
+                status[f"consensus:{symbol}"] = f"FAILED {error}"
+    for name, line in status.items():
+        print(f"{name}: {line}")
+    return 1 if any("FAILED" in line for line in status.values()) else 0
+
+
+def _pulse_data(args) -> int:
+    status = pulse_data.fetch_all(args.out_dir, pulse_data.PANEL_SYMBOLS)
+    for name, line in status.items():
+        print(f"{name}: {line}")
+    return 1 if any("FAILED" in line for line in status.values()) else 0
+
+
+def _pulse_backtest(args) -> int:
+    report = pulse_backtest.run_backtest(args.data, workers=args.workers)
+    text = pulse_backtest.to_json(report)
+    if args.out:
+        args.out.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0
+
+
+def _pulse_real(args) -> int:
+    from charrua_forecaster.pulse import real
+
+    text = json.dumps(real.run(args.published, args.data), indent=2)
+    if args.out:
+        args.out.write_text(text + "\n", encoding="utf-8")
+    print(text)
     return 0
 
 

@@ -59,3 +59,22 @@ def test_continuous_range_text_names_open_bounds():
     (question,) = parse_post(post(question=raw), SITE)
     assert question.cdf_size == 201
     assert "cannot fall below 0 and can fall above 50" in question.text
+
+
+def test_our_standing_forecast_time_and_values_are_read_when_the_api_gives_them():
+    latest = {"start_time": 1798000000.5, "forecast_values": [0.3, 0.7]}
+    (question,) = parse_post(post(7, binary_raw(my_forecasts={"latest": latest})), SITE)
+    assert question.my_forecast_time.isoformat() == "2026-12-23T04:26:40.500000+00:00"
+    assert question.my_forecast_values == (0.3, 0.7)
+
+
+def test_an_unreadable_forecast_time_is_none_so_no_update_can_repeat():
+    for start in (None, "", "not a time", True):
+        (question,) = parse_post(post(7, binary_raw(my_forecasts={"latest": {"start_time": start}})), SITE)
+        assert question.already_forecast and question.my_forecast_time is None
+
+
+def test_an_iso_forecast_time_is_accepted():
+    latest = {"start_time": "2026-12-06T12:00:00Z"}
+    (question,) = parse_post(post(7, binary_raw(my_forecasts={"latest": latest})), SITE)
+    assert question.my_forecast_time.hour == 12

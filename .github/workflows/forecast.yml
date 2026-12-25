@@ -1,4 +1,4 @@
-# Forecasts every open question that has no forecast yet.
+# Forecasts every open question that has no forecast yet, and updates Market Pulse questions near their close.
 # GitHub's own cron often skips runs, so cron-job.org also sends workflow_dispatch every
 # 15 minutes (see README). A run that finds nothing new spends nothing, and a run stops starting
 # questions after RUN_BUDGET_MINUTES (35 by default), well inside the job timeout.
@@ -41,4 +41,8 @@ jobs:
           GEMINI_FALLBACK_MODELS: ${{ vars.GEMINI_FALLBACK_MODELS }}
           GEMINI_RPM: ${{ vars.GEMINI_RPM }}
           FRONTIER_MODEL: ${{ vars.FRONTIER_MODEL }}
+          MARKET_PULSE: ${{ vars.MARKET_PULSE }}
+          PULSE_TOURNAMENTS: ${{ vars.PULSE_TOURNAMENTS }}
+          PULSE_KINDS: ${{ vars.PULSE_KINDS }}
+          PULSE_UPDATE_HOURS: ${{ vars.PULSE_UPDATE_HOURS }}
         run: python -m charrua_forecaster run

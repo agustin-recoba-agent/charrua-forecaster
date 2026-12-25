@@ -1,6 +1,6 @@
 # charrua-forecaster
 
-A forecasting bot for the Metaculus FutureEval bot tournaments and MiniBench. For each open question it gathers research from free sources, writes an outside view before reading any news, asks three Gemini Flash runs and one frontier model for a forecast, posts the plain mean with clamped tails, and leaves one comment with the reasoning. It runs unattended on GitHub Actions. The same core forecasts Mantic's Crucible tournaments, which run on a fork of the Metaculus platform; see [Crucible](#crucible).
+A forecasting bot for the Metaculus FutureEval bot tournaments and MiniBench. For each open question it gathers research from free sources, writes an outside view before reading any news, asks three Gemini Flash runs and one frontier model for a forecast, posts the plain mean with clamped tails, and leaves one comment with the reasoning. It runs unattended on GitHub Actions. Questions of the quarterly Market Pulse Challenge that it recognises get a statistical forecast from price and earnings data instead (see [Market Pulse mode](#market-pulse-mode)). The same core forecasts Mantic's Crucible tournaments, which run on a fork of the Metaculus platform; see [Crucible](#crucible).
 
 Status: live since 2026-12-23 as the Metaculus bot `charrua_forecaster-bot`, run by GitHub Actions in its own public repository. The free-tier fixes below were deployed the same day (commit 24bb47f). The first scheduled Forecast run on that commit finished without error, found no open question to forecast and so did not exercise the model pool; the pool and the headline research were checked by a local dry run instead. Crucible is built but has no token yet. See [Limits](#limits) for what still holds the bot back.
 
@@ -137,6 +137,92 @@ Read it with care. The test model is not the live model, and the holdout has 51 
 
 The result is evidence that the bot is overconfident, not that it has no skill. A forecaster that cannot beat 50% cannot win a prize. Keep the bot running on MiniBench only to collect real scores. Stop it if its first two weeks of resolved questions score below the community baseline, and test again with the live model when its quota allows.
 
+## Market Pulse mode
+
+The Market Pulse Challenge is a quarterly Metaculus tournament (USD 7,500 pool, 26Q4 id 33131) with rolling questions and spot scoring: only the forecast standing at each question's close counts. Bots may enter. This mode answers the questions it recognises from price and earnings data, with no model call for the number, and sends everything else to the pipeline above.
+
+### What it does
+
+- Discovery. Each `run` and `watch` lists the tournaments through the API and adds every project whose name matches "Market Pulse Challenge NNQN" and whose dates include now. 27Q1 needs no variable change. `MARKET_PULSE=off` turns the mode off.
+- First forecast. A new question is forecast as soon as a run sees it, as before.
+- Update. In a Market Pulse tournament only, a question that has our forecast is forecast again once it is within `PULSE_UPDATE_HOURS` (4) of its close, at least `PULSE_MIN_UPDATE_MINUTES` (55) after the last forecast, and only when there is something new: a daily price bar dated after our last forecast, or a CDF that moves by 0.01 or more anywhere. Without the time of our last forecast no update is made. A question that only the model pipeline can answer is never updated, so the Gemini quota is not spent twice. FutureEval and MiniBench keep their single forecast, and `tests/test_pulse_schedule.py` checks it.
+- Statistical forecasters, for a question whose title and label read cleanly (anything unclear falls back):
+  - relative return of Nasdaq-100, gold or crude oil futures against S&P 500 futures, and of Nvidia against Microsoft or Apple, over the period of the label;
+  - maximum intraday VIX over the period;
+  - ending value of the 10-year Treasury yield or the ICE BofA high-yield spread;
+  - EPS of the first report after a month, on the basis the question text names (GAAP, or adjusted and non-GAAP). With no text, the basis that the published results prove for that company is used: GAAP for the six companies in `EPS_BASIS_PROVEN` (Apple, AMD, Amazon, Meta, Microsoft and Nvidia). A company with no text and no proof, and a text that names both bases, fall back.
+- A source that fails, a history that is too short or too old (6 days), a CDF the platform would reject or an unrecognised question sends the question to the model pipeline.
+
+### How the numbers are made
+
+- Returns, yield changes and spread changes: the move over the period's trading days, divided by the volatility known on its first day (an EWMA blended with the two-year mean square), gives a sample of standardized moves from up to 20 years. The forecast rescales that sample by today's volatility, smooths it and mixes in 2% of a Student-t with 3 degrees of freedom. The spread is in percentage points of simple return, from the last close before the period to the last close in it. A period that has begun adds the part already realized.
+- VIX maximum: the log of the highest intraday high over the same trading days, regressed on the log of the last close over every past window of that shape; residuals are scaled by a fitted function of the level.
+- Adjusted EPS: consensus (Yahoo) times one plus the relative surprise. The surprise sample is the pool of 292 reported quarters of 74 large companies (Nasdaq, saved in `pulse/data/eps_surprises.json`), shifted toward the company's own average by as many quarters as it has against 4 of the pool.
+- GAAP EPS: the consensus is an adjusted figure, so it is never used raw for a GAAP question. The company's recent gap is the mean of its last four (GAAP EPS less consensus) over consensus, from the SEC's XBRL filings. The centre is the consensus moved by that gap. The spread is the pool's past errors of exactly that rule (a quarter's gap less the mean of the same company's earlier gaps), which is wider than the adjusted surprise. A company with no GAAP history gets the pooled raw gaps, wider still. Test: `test_a_gaap_question_never_uses_the_adjusted_consensus_raw`.
+- Calibrated normal: for each kind, a normal centred on the same quantity (zero spread, last value, last close, the consensus moved by the recent gap) with the root mean square of past misses. It is the form a group ships in when the model is clearly worse (see below).
+- Sources, all free and keyless: Yahoo chart (ES=F, NQ=F, CL=F, GC=F, NVDA, MSFT, AAPL), the Cboe VIX history, FRED `DGS10` and `BAMLH0A0HYM2`, Nasdaq earnings surprises, Yahoo analyst estimates and the SEC XBRL company concepts. Plain `requests` calls get HTTP 429 from Yahoo and an HTTP/2 error from FRED on the build machine, so the fetcher presents a Chrome client through `curl_cffi`; with it every source answered on 2026-12-25. `python -m charrua_forecaster pulse-sources` checks them all. They were not checked from a GitHub-hosted runner: the token used here cannot push workflow files. The `pulse-sources.yml` job does it once the folder is in the bot's repository.
+
+### Which groups ship
+
+Round 1 shipped a group only if it beat both baselines on at least 60 later-part cases. That rule was wrong. A spread group that ties a calibrated normal is still a calibrated forecast with near-close updates, and the model pipeline has no measured skill on these questions and never updates. The rule now: a group ships as the fitted model unless it is clearly worse than the calibrated normal, meaning the paired gap is more than two standard errors against the model in log score or in CRPS. A group that is clearly worse ships as the calibrated normal itself, never as the pipeline (`PULSE_NORMAL_KINDS`). There is no minimum number of cases.
+
+This rule was changed after the round 1 scores were seen, so it is a decision about what to ship and no pre-registered test. The round 1 numbers did not change: round 2 re-ran the same backtest and added a GAAP group. No group is clearly worse, so all nine kinds ship as the fitted model by default.
+
+### Backtest
+
+The rebuilt questions: every biweekly period since 2008-01 became a case that closes the evening before it starts, answered by the shipped code from data dated before that close. The split by date was fixed before any score was read. Periods starting before 2021-01-01 tune the hyperparameters from a small grid, and the later part is scored once. For EPS the split is 2026-05-01 and the cases are the 74 companies' reported quarters, each with only earlier reports in its pool.
+
+Two baselines are scored on the same cases and grids. Wide normal: centred on the last value (zero for a spread, the consensus for EPS), standard deviation a sixth of the question range. Calibrated normal: same centre, with the root mean square miss of the tuning part. The pipeline's own shape was not run: it shares the free Gemini quota (about 20 requests a day for each model), and the same cases would need more than a thousand calls.
+
+Higher log score is better (0 is a uniform forecast); lower CRPS is better. CRPS is in the question's unit: points for VIX, percentage points for spreads and yields, dollars for EPS. Coverage is the share of outcomes inside the central 50% and 90% intervals.
+
+| Group | Later-part cases | Log score: model, wide, calibrated | CRPS: model, wide, calibrated | Coverage 50% / 90% | Log gap to calibrated, in standard errors |
+|---|---|---|---|---|---|
+| Nasdaq-100 vs S&P 500 | 151 | 0.469, 0.459, 0.442 | 0.948, 0.944, 0.946 | 54% / 89% | +0.9 |
+| Gold vs S&P 500 | 151 | 0.344, 0.328, 0.314 | 2.143, 2.131, 2.160 | 55% / 93% | +1.1 |
+| Crude oil vs S&P 500 | 152 | 0.366, 0.361, 0.378 | 4.178, 4.135, 4.137 | 49% / 91% | -0.3 |
+| Nvidia vs Microsoft | 152 | 0.362, 0.331, 0.354 | 4.205, 4.233, 4.233 | 54% / 90% | +0.3 |
+| Nvidia vs Apple | 152 | 0.267, 0.235, 0.284 | 4.620, 4.643, 4.601 | 47% / 90% | -0.9 |
+| VIX maximum | 155 | 1.579, 0.753, 0.925 | 2.292, 3.647, 3.479 | 53% / 94% | +13 |
+| 10-year yield | 155 | 1.156, 0.840, 1.130 | 0.095, 0.111, 0.096 | 54% / 92% | +1.3 |
+| High-yield spread | 21 | 2.080, 0.955, 2.116 | 0.104, 0.242, 0.103 | 52% / 90% | -0.4 |
+| EPS, adjusted basis | 168 | 0.950, 0.366, 0.374 | 0.191, 0.254, 0.256 | 70% / 92% | +5.2 |
+| EPS, GAAP basis | 143 | -0.209, -0.292, -2.627 | 0.386, 0.341, 0.544 | 52% / 81% | +15 |
+
+Later-part periods run from 2021-01-11 to 2026-12-07 (EPS: from 2026-05-01). For GAAP, the calibrated normal sits on the raw adjusted consensus, which is the figure a GAAP question must not use, so its poor score is the point. The full reports, with every paired gap and standard error, are in `reports/pulse-backtest-2026-12-24.json` (round 1) and `reports/pulse-backtest-round2-2026-12-25.json`.
+
+- VIX maximum and adjusted EPS win by many standard errors. Most of the EPS gain is the learned beat: large companies report about 4% above the consensus, a shape a centred normal cannot hold.
+- The five spread groups, the 10-year yield and the high-yield spread are within two standard errors of the calibrated normal. They are calibrated forecasts that update near the close, and nothing in the backtest says they are better than a plain normal.
+- GAAP EPS beats the raw-consensus normal by a wide margin and the wide normal in log score (+0.41, standard error 0.18), but it is behind the wide normal in CRPS (0.386 against 0.341) and its 90% interval holds only 81% of the outcomes. It is too narrow. The hyperparameter picked on the tuning part (43 cases) was no widening. Revisit it when the panel has more GAAP quarters.
+- FRED publishes only the last three years of the high-yield spread, which leaves 21 later-part cases.
+
+Run it again with:
+
+```sh
+python -m charrua_forecaster pulse-data --out-dir data/pulse
+python -m charrua_forecaster pulse-backtest --data data/pulse --out report.json --workers 4
+```
+
+### Results published on the question pages
+
+The pages of the seven editions print results for the first four subquestions of some groups. They were read with the sharp-search fetch tool, and 82 results were collected into `reports/published-results-2026-12-24.json`, each with its page URL: 28 EPS, 28 revenue, 18 guidance and 8 spread. Another 18 rows (yes or no questions on S&P 500 additions) were left out. The API still hides the resolutions, and no page showed results for VIX, the yield, the spread or the Nasdaq-100 groups.
+
+- Spread definition, confirmed. The 8 published gold and crude oil results of 26Q4 are reproduced by the code to 0.004 percentage points (rounding): the return runs from the last close before the first day to the last close of the period, on Yahoo's GC=F, CL=F and ES=F. The first day's close and open do not reproduce them.
+- EPS basis, confirmed. Of the 28 published EPS results, 23 equal the diluted GAAP EPS in the company's SEC filing to the cent, 2 are within 0.01 (a fourth quarter derived as the year less nine months), and 3 are bounds that agree with it. The adjusted figure that Nasdaq publishes differs for AMD every quarter, for Amazon in two quarters, for Meta in three and for Apple in two. This is why a question with no basis in its text resolves as GAAP for those companies.
+- Real questions, scored with data and reports dated before each close (`pulse-real`, `reports/pulse-real-2026-12-25.json`). Spreads, 8 cases: model 0.133 log score and 4.153 CRPS, calibrated normal 0.228 and 4.074, wide normal 0.159 and 4.148. That is too few cases to separate them. EPS, 12 cases (26Q1 to 26Q4, where the panel has the report): the GAAP model scores 0.327 in log score and 0.423 in CRPS, the adjusted model used raw -0.015 and 0.374, the calibrated normal on the raw consensus -1.065 and 0.395, the wide normal -0.300 and 0.311. The GAAP model is ahead on log score and behind the wide normal on CRPS, as in the backtest.
+
+### Revenue
+
+Revenue stays off. The published results give 28 revenue cases (4 companies by 7 editions). The consensus before each report came from dated news found with the search tool: a figure in billions near "expect", "estimate" or "consensus" in a page dated before the report, within 0.8 to 1.45 times the previous edition's revenue, with at least two pages within 3% of each other. 9 cases passed, 1 of them suspect (a quoted figure that is probably guidance), so 8 clean cases against the 30 needed. The file with every case and its URLs is `reports/revenue-sample-2026-12-24.json`. Revenue questions go to the model pipeline.
+
+### What is not covered
+
+- Revenue questions (above), NVIDIA's forward guidance, S&P 500 additions, the CNN Fear & Greed index and any question whose title the parser does not match.
+- EPS questions with no basis in the text for a company that has no published result (Tesla, SpaceX, Google), and questions that name both bases. SpaceX also has no earnings history.
+- Resolution sources not yet confirmed: the Cboe intraday high for VIX, the FRED daily value for the yield and the spread, and total return against plain price for the Nvidia pairs. The public API returns empty question text and the read of the bot token was refused, so the text of these questions was not seen. `PLAN-27Q1.md` lists the checks.
+- Futures roll jumps stay in Yahoo's spliced series. The published gold and crude oil results include them, so the history does too.
+- Dry-run forecasts for 26Q4: all 69 subquestions are closed or resolved, so none could be forecast. `dry-runs/26q4-last-period-2026-12-24.json` holds what the bot would have stood at the close of the 8 questions of the last period (Dec 21 to Jan 1, closed on 2026-12-21), from data through 2026-12-18. Score them against the resolutions after 2027-01-01. Nothing was posted.
+
 ## Limits
 
 What still holds the bot back, as measured on 2026-12-23:
@@ -179,6 +265,13 @@ Variables (repository variables in GitHub):
 | `SEARCH_BUDGET` | `10` | Grounded Gemini calls per run with `WEB_SEARCH=gemini`, shared by all questions |
 | `RUN_BUDGET_MINUTES` | `35` | A run starts no new question after this long |
 | `FALLBACK_MINUTES` | `90` | A question closing this soon gets a neutral prior if every model run fails |
+| `MARKET_PULSE` | `on` | `off` turns Market Pulse mode off (no discovery, no statistical forecasts, no updates) |
+| `PULSE_TOURNAMENTS` | (empty) | Extra Market Pulse slugs; open editions are found by name and dates anyway |
+| `PULSE_KINDS` | all nine | The statistical forecasters in use: `NQ-ES,GC-ES,CL-ES,NVDA-MSFT,NVDA-AAPL,vix_max,ust10y,hyoas,eps` |
+| `PULSE_NORMAL_KINDS` | (empty) | Kinds answered with the calibrated normal instead of the fitted model |
+| `PULSE_UPDATE_HOURS` | `4` | A Market Pulse question may be updated this long before its close |
+| `PULSE_MIN_UPDATE_MINUTES` | `55` | Least time between two forecasts of one question |
+| `PULSE_CHANGE_THRESHOLD` | `0.01` | Without a new price bar, the CDF must move this much anywhere for an update |
 
 ## Workflows
 
@@ -187,6 +280,7 @@ The `.github/workflows/` files run once this folder is the root of its own repos
 - `forecast.yml`: `run` every 10 minutes on GitHub's cron and on every `workflow_dispatch`. A concurrency group stops two runs from overlapping. GitHub's cron misses many runs (nostreambot measured 22% delivered over 12 days), so cron-job.org sends the dispatch every 15 minutes as the main trigger.
 - `watchdog.yml`: every day at 12:00 UTC it opens an issue listing questions open 2 hours or more with no forecast. Every Monday it commits `snapshots/<date>.json` with the bot's leaderboard entry and the credit left. The weekly commit also keeps the repository active: GitHub turns scheduled workflows off after 60 days without activity.
 - `crucible.yml`: `run --platform crucible` every 10 minutes and on every `workflow_dispatch`, with its own concurrency group. It does nothing until the `CRUCIBLE_TOKEN` secret exists.
+- `pulse-sources.yml`: fetches every Market Pulse data source from a GitHub-hosted runner, on demand and every Monday.
 - `ci.yml`: lint and tests on every push.
 
 ## Owner steps
@@ -263,6 +357,15 @@ About 30 minutes. Use a personal e-mail address.
 | `charrua_forecaster/config.py` | Settings and the per-platform defaults |
 | `charrua_forecaster/backtest.py` | Replays resolved questions and scores the forecasts; builds and splits the Manifold question set |
 | `charrua_forecaster/calibration.py` | Fits and scores candidate changes on saved backtest rows, with bootstrap intervals |
-| `charrua_forecaster/cli.py` | `run`, `backtest`, `dataset`, `calibrate`, `watch` and `snapshot` |
+| `charrua_forecaster/cli.py` | `run`, `backtest`, `dataset`, `calibrate`, `watch`, `snapshot`, `pulse-sources`, `pulse-data`, `pulse-backtest` and `pulse-real` |
+| `charrua_forecaster/pulse/spec.py` | Reads a Market Pulse question's title and text into what to forecast; anything unclear gives none |
+| `charrua_forecaster/pulse/data.py` | The free price, VIX, FRED and earnings sources, their parsers and the folder reader for backtests |
+| `charrua_forecaster/pulse/models.py` | Volatility-scaled empirical distributions, the VIX regression and the surprise model |
+| `charrua_forecaster/pulse/forecaster.py` | Turns a recognised question into a CDF or probability and a comment |
+| `charrua_forecaster/pulse/schedule.py` | When a question is updated and whether an update has news |
+| `charrua_forecaster/pulse/backtest.py` | Rebuilds past questions from history, scores them against two baselines and gives the ship verdict |
+| `charrua_forecaster/pulse/gaap.py` | A company's recent GAAP gap and the pool's past errors of that rule |
+| `charrua_forecaster/pulse/real.py` | Scores the forecasters on questions whose results the pages publish |
+| `charrua_forecaster/pulse/calendar.py`, `scoring.py` | US trading days; log score and CRPS on a CDF grid |
 
 `pipeline.Forecaster` takes the platform-free `Question` and returns the payload and comment, so a Crucible bot reuses it with `--platform crucible` and its own tournament slug.

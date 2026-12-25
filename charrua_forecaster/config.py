@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+PULSE_SLUG = re.compile(r"market-pulse-\d{2}q[1-4]")
+# Every kind the code can forecast. All are on: a group ships as the fitted model unless the backtest finds it
+# clearly worse than the calibrated normal, and then it ships as that normal (`PULSE_NORMAL_KINDS`).
+ALL_PULSE_KINDS = ("NQ-ES", "GC-ES", "CL-ES", "NVDA-MSFT", "NVDA-AAPL", "vix_max", "ust10y", "hyoas", "eps")
+PULSE_KINDS = ALL_PULSE_KINDS
 
 
 def _list(value: str | None, default: str) -> tuple[str, ...]:
@@ -16,6 +23,15 @@ def _fallbacks(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
     if not value:
         return default
     return () if value.strip().lower() == "none" else _list(value, "")
+
+
+def _on_off(value: str | None, default: bool) -> bool:
+    choice = (value or "").strip().lower()
+    if not choice:
+        return default
+    if choice not in ("on", "off"):
+        raise ValueError(f"MARKET_PULSE must be on or off, not {value!r}")
+    return choice == "on"
 
 
 def _web_search(value: str | None, default: str) -> str:
@@ -108,6 +124,23 @@ class Settings:
     # A question that closes within this many minutes gets a neutral prior if every model run fails;
     # with more time left it waits for the next run instead of locking in a weak forecast.
     fallback_minutes: float = 90.0
+    # Market Pulse: questions of these tournaments (found by name and dates, plus any configured slug) with
+    # a statistical forecaster get one forecast as soon as they open and one update before they close.
+    pulse: bool = True
+    pulse_tournaments: tuple[str, ...] = ()
+    pulse_kinds: tuple[str, ...] = PULSE_KINDS
+    # Kinds answered with the calibrated normal instead of the fitted model.
+    pulse_normal_kinds: tuple[str, ...] = ()
+    # A question inside this many hours of its close may be updated: spot scoring counts only the forecast
+    # standing at the close. Scheduled runs come every hour or so, with gaps up to 76 minutes.
+    pulse_update_hours: float = 4.0
+    # Two updates of one question are at least this far apart.
+    pulse_min_update_minutes: float = 55.0
+    # Without a new price bar, an update needs the CDF to move by at least this much anywhere.
+    pulse_change_threshold: float = 0.01
+
+    def is_pulse(self, tournament: str) -> bool:
+        return self.pulse and (tournament in self.pulse_tournaments or bool(PULSE_SLUG.fullmatch(tournament)))
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -144,4 +177,11 @@ class Settings:
             searxng_url=env.get("SEARXNG_URL", ""),
             run_budget_minutes=_float(env, "RUN_BUDGET_MINUTES", base.run_budget_minutes),
             fallback_minutes=_float(env, "FALLBACK_MINUTES", base.fallback_minutes),
+            pulse=_on_off(env.get("MARKET_PULSE"), base.pulse),
+            pulse_tournaments=_list(env.get("PULSE_TOURNAMENTS"), ""),
+            pulse_kinds=_list(env.get("PULSE_KINDS"), ",".join(base.pulse_kinds)),
+            pulse_normal_kinds=_list(env.get("PULSE_NORMAL_KINDS"), ""),
+            pulse_update_hours=_float(env, "PULSE_UPDATE_HOURS", base.pulse_update_hours),
+            pulse_min_update_minutes=_float(env, "PULSE_MIN_UPDATE_MINUTES", base.pulse_min_update_minutes),
+            pulse_change_threshold=_float(env, "PULSE_CHANGE_THRESHOLD", base.pulse_change_threshold),
         )

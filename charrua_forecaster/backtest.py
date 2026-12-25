@@ -203,7 +203,7 @@ def save(questions: list[Question], path: Path) -> None:
     with path.open("w", encoding="utf-8") as handle:
         for question in questions:
             row = asdict(question)
-            for key in ("open_time", "close_time", "as_of"):
+            for key in ("open_time", "close_time", "as_of", "my_forecast_time"):
                 row[key] = row[key].isoformat() if row[key] else None
             handle.write(json.dumps(row) + "\n")
 
@@ -217,6 +217,8 @@ def load(path: Path) -> list[Question]:
             row["options"] = tuple(row.get("options") or ())
             row["open_time"], row["close_time"] = parse_time(row.get("open_time")), parse_time(row.get("close_time"))
             row["as_of"] = parse_time(row.get("as_of"))
+            row["my_forecast_time"] = parse_time(row.get("my_forecast_time"))
+            row["my_forecast_values"] = tuple(row.get("my_forecast_values") or ())
             questions.append(Question(**row))
     return questions
 
