@@ -1,0 +1,15 @@
+{
+  "date": "2026-12-28",
+  "bot": "charrua_forecaster-bot",
+  "standings": {
+    "fall-futureeval-2026": {
+      "entries": 1170,
+      "bot": null
+    },
+    "minibench": {
+      "entries": 0,
+      "bot": null
+    }
+  },
+  "frontier_credit_remaining_usd": null
+}
